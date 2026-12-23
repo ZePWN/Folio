@@ -1,0 +1,1170 @@
+import AdmZip from 'adm-zip';
+import crypto from 'crypto';
+import dotenv from 'dotenv';
+import exifr from 'exifr';
+import express from 'express';
+import type { NextFunction, Request, Response } from 'express';
+import fs from 'fs';
+import { imageSize } from 'image-size';
+import multer from 'multer';
+import path from 'path';
+import { fileURLToPath } from 'url';
+import { DEFAULT_SETTINGS } from './src/shared/types.ts';
+import type {
+  AppState,
+  DisplaySettings,
+  Gallery,
+  MetadataField,
+  OverlayCorner,
+  PhotoExif,
+  PhotoItem,
+  PhotoSource,
+  PlaybackMode,
+  RemoteCommandType,
+  ScheduleRule,
+  TransitionMode,
+  TransitionStyle,
+  WeatherData,
+} from './src/shared/types.ts';
+
+dotenv.config();
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const PORT = Number.parseInt(process.env.PORT || '3000', 10);
+const DATA_DIR = path.resolve(process.env.DATA_DIR || path.join(__dirname, 'data'));
+const UPLOAD_DIR = path.join(DATA_DIR, 'uploads');
+const STATE_FILE = path.join(DATA_DIR, 'state.json');
+
+const ALLOWED_IMAGE_EXTENSIONS = new Set(['.jpg', '.jpeg', '.png', '.webp', '.gif', '.avif']);
+const ALLOWED_MIME_TYPES = new Set([
+  'image/jpeg',
+  'image/jpg',
+  'image/png',
+  'image/webp',
+  'image/gif',
+  'image/avif',
+  'application/zip',
+  'application/x-zip-compressed',
+  'application/octet-stream',
+]);
+
+const MAX_UPLOAD_FILES = 30;
+const MAX_SINGLE_FILE_BYTES = 50 * 1024 * 1024; // 50 MB
+const MAX_ZIP_ENTRIES = 160;
+const MAX_ZIP_ENTRY_BYTES = 25 * 1024 * 1024; // 25 MB
+const MAX_ZIP_TOTAL_BYTES = 200 * 1024 * 1024; // 200 MB
+
+interface StoredState {
+  photos: PhotoItem[];
+  galleries: Gallery[];
+  schedules: ScheduleRule[];
+  settings: DisplaySettings;
+  version: number;
+}
+
+interface SseClient {
+  id: string;
+  role: 'display' | 'manager';
+  res: Response;
+}
+
+const sseClients = new Map<string, SseClient>();
+const weatherCache = new Map<string, { data: WeatherData; expiresAt: number }>();
+
+function ensureDirs(): void {
+  fs.mkdirSync(UPLOAD_DIR, { recursive: true });
+}
+
+function readDimensionsSafe(buffer: Buffer, fallbackWidth = 1600, fallbackHeight = 1067) {
+  try {
+    const dim = imageSize(buffer);
+    if (dim.width && dim.height && dim.width > 0 && dim.height > 0) {
+      return { width: dim.width, height: dim.height };
+    }
+  } catch {
+    // Fall back gracefully
+  }
+  return { width: fallbackWidth, height: fallbackHeight };
+}
+
+function sampleImagePath(urlPath: string): string {
+  const relative = urlPath.replace(/^\/+/, '');
+  return path.join(__dirname, relative);
+}
+
+function buildSeedState(): StoredState {
+  const now = new Date().toISOString();
+
+  const galleries: Gallery[] = [
+    {
+      id: 'gal-architecture',
+      name: 'Architectural Light',
+      description: 'Quiet concrete volumes, sunlit geometry, and sculptural form.',
+      createdAt: now,
+      coverPhotoId: 'sample-nordic-concrete',
+    },
+    {
+      id: 'gal-horizons',
+      name: 'Quiet Horizons',
+      description: 'Atmospheric coasts, dusk ridges, and minimalist desert contours.',
+      createdAt: now,
+      coverPhotoId: 'sample-coastal-mist',
+    },
+    {
+      id: 'gal-studies',
+      name: 'Material Studies',
+      description: 'Tactile stoneware, deep shadows, and silver-gelatin contrast.',
+      createdAt: now,
+      coverPhotoId: 'sample-ceramic-study',
+    },
+  ];
+
+  const seeds: Array<{
+    id: string;
+    title: string;
+    url: string;
+    fallbackW: number;
+    fallbackH: number;
+    galleryIds: string[];
+    exif: PhotoExif;
+  }> = [
+    {
+      id: 'sample-nordic-concrete',
+      title: 'North Atrium, Late Sun',
+      url: '/src/assets/images/gallery_nordic_concrete_1798064381400.jpg',
+      fallbackW: 1920,
+      fallbackH: 1080,
+      galleryIds: ['gal-architecture'],
+      exif: {
+        camera: 'Leica M11',
+        lens: 'Summilux-M 35mm f/1.4',
+        focalLength: '35mm',
+        aperture: 'f/8',
+        shutterSpeed: '1/250s',
+        iso: '64',
+        dateTaken: '2026-09-14',
+        location: 'Humlebaek, Denmark',
+      },
+    },
+    {
+      id: 'sample-coastal-mist',
+      title: 'Basalt Sea Cliffs in Fog',
+      url: '/src/assets/images/gallery_coastal_mist_1798064380862.jpg',
+      fallbackW: 1600,
+      fallbackH: 1200,
+      galleryIds: ['gal-horizons'],
+      exif: {
+        camera: 'Hasselblad X2D 100C',
+        lens: 'XCD 55mm f/2.5V',
+        focalLength: '55mm',
+        aperture: 'f/11',
+        shutterSpeed: '2.5s',
+        iso: '64',
+        dateTaken: '2026-10-03',
+        location: 'Reykjanes, Iceland',
+      },
+    },
+    {
+      id: 'sample-ceramic-study',
+      title: 'Stoneware & Limestone Plinth',
+      url: '/src/assets/images/gallery_ceramic_study_1798064381106.jpg',
+      fallbackW: 1200,
+      fallbackH: 1600,
+      galleryIds: ['gal-studies'],
+      exif: {
+        camera: 'Fujifilm GFX 100S',
+        lens: 'GF 80mm f/1.7 R WR',
+        focalLength: '80mm',
+        aperture: 'f/4',
+        shutterSpeed: '1/125s',
+        iso: '100',
+        dateTaken: '2026-08-22',
+        location: 'Kyoto, Japan',
+      },
+    },
+    {
+      id: 'sample-monochrome-stairs',
+      title: 'Oculus Spiral',
+      url: '/src/assets/images/gallery_monochrome_stairs_1798064380789.jpg',
+      fallbackW: 1400,
+      fallbackH: 1400,
+      galleryIds: ['gal-architecture', 'gal-studies'],
+      exif: {
+        camera: 'Leica M11 Monochrom',
+        lens: 'Super-Elmar-M 21mm f/3.4',
+        focalLength: '21mm',
+        aperture: 'f/5.6',
+        shutterSpeed: '1/500s',
+        iso: '125',
+        dateTaken: '2026-07-19',
+        location: 'Basel, Switzerland',
+      },
+    },
+    {
+      id: 'sample-cypress-dusk',
+      title: 'Cypress Ridge at Twilight',
+      url: '/src/assets/images/gallery_cypress_dusk_1798064381882.jpg',
+      fallbackW: 1080,
+      fallbackH: 1920,
+      galleryIds: ['gal-horizons'],
+      exif: {
+        camera: 'Pentax 67II',
+        lens: '105mm f/2.4',
+        focalLength: '105mm',
+        aperture: 'f/4',
+        shutterSpeed: '1/60s',
+        iso: '400',
+        dateTaken: '2026-06-11',
+        location: 'Val d’Orcia, Italy',
+      },
+    },
+    {
+      id: 'sample-desert-dune',
+      title: 'Ochre Crest, First Light',
+      url: '/src/assets/images/gallery_desert_dune_1798064382989.jpg',
+      fallbackW: 1800,
+      fallbackH: 1200,
+      galleryIds: ['gal-horizons'],
+      exif: {
+        camera: 'Hasselblad X2D 100C',
+        lens: 'XCD 90mm f/2.5V',
+        focalLength: '90mm',
+        aperture: 'f/8',
+        shutterSpeed: '1/400s',
+        iso: '64',
+        dateTaken: '2026-05-08',
+        location: 'Sossusvlei, Namibia',
+      },
+    },
+  ];
+
+  const photos: PhotoItem[] = seeds.map((s) => {
+    let width = s.fallbackW;
+    let height = s.fallbackH;
+    let sizeBytes = 0;
+    try {
+      const diskPath = sampleImagePath(s.url);
+      if (fs.existsSync(diskPath)) {
+        const buf = fs.readFileSync(diskPath);
+        sizeBytes = buf.length;
+        const dim = readDimensionsSafe(buf, s.fallbackW, s.fallbackH);
+        width = dim.width;
+        height = dim.height;
+      }
+    } catch {
+      // Keep fallback dimensions
+    }
+    return {
+      id: s.id,
+      filename: path.basename(s.url),
+      title: s.title,
+      url: s.url,
+      width,
+      height,
+      aspectRatio: Number((width / height).toFixed(4)),
+      sizeBytes,
+      source: 'sample',
+      galleryIds: s.galleryIds,
+      uploadedAt: now,
+      exif: s.exif,
+    };
+  });
+
+  const schedules: ScheduleRule[] = [
+    {
+      id: 'sched-morning',
+      galleryId: 'gal-architecture',
+      label: 'Morning Architecture',
+      daysOfWeek: [0, 1, 2, 3, 4, 5, 6],
+      startTime: '07:00',
+      endTime: '17:00',
+      enabled: true,
+    },
+    {
+      id: 'sched-evening',
+      galleryId: 'gal-horizons',
+      label: 'Evening Horizons',
+      daysOfWeek: [0, 1, 2, 3, 4, 5, 6],
+      startTime: '17:00',
+      endTime: '23:00',
+      enabled: true,
+    },
+    {
+      id: 'sched-late',
+      galleryId: 'gal-studies',
+      label: 'Night Material Studies',
+      daysOfWeek: [0, 1, 2, 3, 4, 5, 6],
+      startTime: '23:00',
+      endTime: '07:00',
+      enabled: true,
+    },
+  ];
+
+  return {
+    photos,
+    galleries,
+    schedules,
+    settings: { ...DEFAULT_SETTINGS },
+    version: 1,
+  };
+}
+
+function loadState(): StoredState {
+  ensureDirs();
+  if (!fs.existsSync(STATE_FILE)) {
+    const seed = buildSeedState();
+    saveStateAtomic(seed);
+    return seed;
+  }
+  try {
+    const raw = fs.readFileSync(STATE_FILE, 'utf-8');
+    const parsed = JSON.parse(raw) as Partial<StoredState>;
+    const merged: StoredState = {
+      photos: Array.isArray(parsed.photos) ? parsed.photos : [],
+      galleries: Array.isArray(parsed.galleries) ? parsed.galleries : [],
+      schedules: Array.isArray(parsed.schedules) ? parsed.schedules : [],
+      settings: { ...DEFAULT_SETTINGS, ...(parsed.settings || {}) },
+      version: typeof parsed.version === 'number' ? parsed.version : 1,
+    };
+    return merged;
+  } catch (err) {
+    console.error('Failed to read state.json, re-seeding:', err);
+    const seed = buildSeedState();
+    saveStateAtomic(seed);
+    return seed;
+  }
+}
+
+function saveStateAtomic(state: StoredState): void {
+  ensureDirs();
+  const tmpFile = `${STATE_FILE}.${crypto.randomUUID()}.tmp`;
+  fs.writeFileSync(tmpFile, JSON.stringify(state, null, 2), 'utf-8');
+  fs.renameSync(tmpFile, STATE_FILE);
+}
+
+let state: StoredState = loadState();
+
+function countConnectedDisplays(): number {
+  let count = 0;
+  for (const client of sseClients.values()) {
+    if (client.role === 'display') count += 1;
+  }
+  return count;
+}
+
+function publicState(): AppState {
+  return {
+    ...state,
+    connectedDisplays: countConnectedDisplays(),
+  };
+}
+
+function broadcast(event: string, payload: unknown): void {
+  const data = `event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`;
+  for (const [id, client] of sseClients.entries()) {
+    try {
+      client.res.write(data);
+    } catch {
+      sseClients.delete(id);
+    }
+  }
+}
+
+function persistAndBroadcast(event: string, payload?: unknown): void {
+  state.version += 1;
+  saveStateAtomic(state);
+  broadcast(event, payload ?? publicState());
+}
+
+function formatShutterSpeed(exposureTime: unknown): string | undefined {
+  if (typeof exposureTime !== 'number' || exposureTime <= 0) return undefined;
+  if (exposureTime >= 1) return `${Number(exposureTime.toFixed(1))}s`;
+  const denom = Math.round(1 / exposureTime);
+  return denom > 0 ? `1/${denom}s` : undefined;
+}
+
+async function extractExifSafe(buffer: Buffer): Promise<PhotoExif | undefined> {
+  try {
+    const parsed = await exifr.parse(buffer, {
+      pick: [
+        'Make',
+        'Model',
+        'LensModel',
+        'FocalLength',
+        'FNumber',
+        'ExposureTime',
+        'ISO',
+        'DateTimeOriginal',
+      ],
+    });
+    if (!parsed || typeof parsed !== 'object') return undefined;
+
+    const make = typeof parsed.Make === 'string' ? parsed.Make.trim() : '';
+    const model = typeof parsed.Model === 'string' ? parsed.Model.trim() : '';
+    const camera = model
+      ? make && !model.toLowerCase().startsWith(make.toLowerCase())
+        ? `${make} ${model}`
+        : model
+      : make || undefined;
+    const lens = typeof parsed.LensModel === 'string' ? parsed.LensModel.trim() || undefined : undefined;
+    const focalLength =
+      typeof parsed.FocalLength === 'number' && parsed.FocalLength > 0
+        ? `${Math.round(parsed.FocalLength)}mm`
+        : undefined;
+    const aperture =
+      typeof parsed.FNumber === 'number' && parsed.FNumber > 0
+        ? `f/${Number(parsed.FNumber.toFixed(1))}`
+        : undefined;
+    const shutterSpeed = formatShutterSpeed(parsed.ExposureTime);
+    const iso =
+      typeof parsed.ISO === 'number' && parsed.ISO > 0 ? String(Math.round(parsed.ISO)) : undefined;
+
+    let dateTaken: string | undefined;
+    if (parsed.DateTimeOriginal instanceof Date && !Number.isNaN(parsed.DateTimeOriginal.getTime())) {
+      dateTaken = parsed.DateTimeOriginal.toISOString().slice(0, 10);
+    }
+
+    if (!camera && !lens && !focalLength && !aperture && !shutterSpeed && !iso && !dateTaken) {
+      return undefined;
+    }
+    return { camera, lens, focalLength, aperture, shutterSpeed, iso, dateTaken };
+  } catch {
+    return undefined;
+  }
+}
+
+function titleFromFilename(name: string): string {
+  const base = path.basename(name, path.extname(name));
+  const cleaned = base
+    .replace(/[_-]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned) return 'Untitled Photograph';
+  return cleaned.slice(0, 120);
+}
+
+function isAllowedImageSignature(buf: Buffer, ext: string): boolean {
+  if (buf.length < 12) return false;
+  if (ext === '.jpg' || ext === '.jpeg') {
+    return buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff;
+  }
+  if (ext === '.png') {
+    return buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47;
+  }
+  if (ext === '.gif') {
+    return buf[0] === 0x47 && buf[1] === 0x49 && buf[2] === 0x46;
+  }
+  if (ext === '.webp') {
+    return (
+      buf.subarray(0, 4).toString('ascii') === 'RIFF' &&
+      buf.subarray(8, 12).toString('ascii') === 'WEBP'
+    );
+  }
+  if (ext === '.avif') {
+    return buf.subarray(4, 8).toString('ascii') === 'ftyp';
+  }
+  return false;
+}
+
+async function saveImageBuffer(
+  buffer: Buffer,
+  originalName: string,
+  galleryIds: string[],
+  source: PhotoSource
+): Promise<PhotoItem | null> {
+  const ext = path.extname(originalName).toLowerCase();
+  if (!ALLOWED_IMAGE_EXTENSIONS.has(ext)) return null;
+  if (!isAllowedImageSignature(buffer, ext)) return null;
+
+  const id = `img-${crypto.randomUUID()}`;
+  const storedName = `${id}${ext}`;
+  const targetPath = path.resolve(UPLOAD_DIR, storedName);
+  if (!targetPath.startsWith(UPLOAD_DIR + path.sep)) {
+    throw new Error('Invalid destination path');
+  }
+
+  fs.writeFileSync(targetPath, buffer);
+  const { width, height } = readDimensionsSafe(buffer);
+  const exif = await extractExifSafe(buffer);
+
+  const photo: PhotoItem = {
+    id,
+    filename: path.basename(originalName).slice(0, 180),
+    title: titleFromFilename(originalName),
+    url: `/api/uploads/${storedName}`,
+    width,
+    height,
+    aspectRatio: Number((width / Math.max(height, 1)).toFixed(4)),
+    sizeBytes: buffer.length,
+    source,
+    galleryIds,
+    uploadedAt: new Date().toISOString(),
+    exif,
+  };
+  return photo;
+}
+
+function safeUnlinkUpload(photoUrl: string): void {
+  if (!photoUrl.startsWith('/api/uploads/')) return;
+  const filename = path.basename(photoUrl.slice('/api/uploads/'.length));
+  if (!filename || filename.includes('..')) return;
+  const resolved = path.resolve(UPLOAD_DIR, filename);
+  if (!resolved.startsWith(UPLOAD_DIR + path.sep)) return;
+  try {
+    if (fs.existsSync(resolved)) fs.unlinkSync(resolved);
+  } catch (err) {
+    console.warn('Could not unlink upload:', err);
+  }
+}
+
+function wmoConditionText(code: number): string {
+  if (code === 0) return 'Clear';
+  if (code === 1) return 'Mainly clear';
+  if (code === 2) return 'Partly cloudy';
+  if (code === 3) return 'Overcast';
+  if (code === 45 || code === 48) return 'Fog';
+  if (code >= 51 && code <= 57) return 'Drizzle';
+  if (code >= 61 && code <= 65) return 'Rain';
+  if (code >= 66 && code <= 67) return 'Freezing rain';
+  if (code >= 71 && code <= 77) return 'Snow';
+  if (code >= 80 && code <= 82) return 'Showers';
+  if (code >= 85 && code <= 86) return 'Snow showers';
+  if (code >= 95) return 'Thunderstorm';
+  return 'Fair';
+}
+
+function clampNum(value: unknown, min: number, max: number, fallback: number): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return fallback;
+  return Math.min(max, Math.max(min, value));
+}
+
+function sanitizeTime(value: unknown, fallback: string): string {
+  if (typeof value !== 'string') return fallback;
+  return /^([01]\d|2[0-3]):[0-5]\d$/.test(value) ? value : fallback;
+}
+
+function sanitizeSettingsPatch(patch: Record<string, unknown>, current: DisplaySettings): DisplaySettings {
+  const playbackModes = new Set<PlaybackMode>(['shuffle_all', 'gallery', 'schedule']);
+  const transitionModes = new Set<TransitionMode>(['single', 'spread', 'mixed']);
+  const transitionStyles = new Set<TransitionStyle>(['slide_fade', 'crossfade', 'drift']);
+  const corners = new Set<OverlayCorner>(['bottom-left', 'bottom-right', 'top-left', 'top-right']);
+  const metaFields = new Set<MetadataField>(['title', 'gallery', 'camera', 'exposure', 'date']);
+
+  const next: DisplaySettings = { ...current };
+
+  if (typeof patch.playbackMode === 'string' && playbackModes.has(patch.playbackMode as PlaybackMode)) {
+    next.playbackMode = patch.playbackMode as PlaybackMode;
+  }
+  if (patch.activeGalleryId === null || typeof patch.activeGalleryId === 'string') {
+    next.activeGalleryId = patch.activeGalleryId;
+  }
+  if (typeof patch.paused === 'boolean') next.paused = patch.paused;
+  if (patch.panelIntervalSec !== undefined) {
+    next.panelIntervalSec = clampNum(patch.panelIntervalSec, 3, 120, current.panelIntervalSec);
+  }
+  if (patch.spreadIntervalSec !== undefined) {
+    next.spreadIntervalSec = clampNum(patch.spreadIntervalSec, 8, 300, current.spreadIntervalSec);
+  }
+  if (typeof patch.transitionMode === 'string' && transitionModes.has(patch.transitionMode as TransitionMode)) {
+    next.transitionMode = patch.transitionMode as TransitionMode;
+  }
+  if (typeof patch.transitionStyle === 'string' && transitionStyles.has(patch.transitionStyle as TransitionStyle)) {
+    next.transitionStyle = patch.transitionStyle as TransitionStyle;
+  }
+  if (patch.transitionDurationMs !== undefined) {
+    next.transitionDurationMs = clampNum(patch.transitionDurationMs, 300, 2600, current.transitionDurationMs);
+  }
+  if (typeof patch.kenBurns === 'boolean') next.kenBurns = patch.kenBurns;
+  if (patch.maxPanels !== undefined) {
+    next.maxPanels = Math.round(clampNum(patch.maxPanels, 1, 5, current.maxPanels));
+  }
+  if (patch.gutterPx !== undefined) {
+    next.gutterPx = Math.round(clampNum(patch.gutterPx, 0, 28, current.gutterPx));
+  }
+  if (patch.radiusPx !== undefined) {
+    next.radiusPx = Math.round(clampNum(patch.radiusPx, 0, 20, current.radiusPx));
+  }
+
+  if (typeof patch.showClock === 'boolean') next.showClock = patch.showClock;
+  if (typeof patch.clock24h === 'boolean') next.clock24h = patch.clock24h;
+  if (typeof patch.showDate === 'boolean') next.showDate = patch.showDate;
+  if (typeof patch.clockPosition === 'string' && corners.has(patch.clockPosition as OverlayCorner)) {
+    next.clockPosition = patch.clockPosition as OverlayCorner;
+  }
+
+  if (typeof patch.showWeather === 'boolean') next.showWeather = patch.showWeather;
+  if (patch.weatherUnit === 'C' || patch.weatherUnit === 'F') next.weatherUnit = patch.weatherUnit;
+  if (typeof patch.weatherCity === 'string') next.weatherCity = patch.weatherCity.trim().slice(0, 100);
+  if (patch.weatherLat !== undefined) next.weatherLat = clampNum(patch.weatherLat, -90, 90, current.weatherLat);
+  if (patch.weatherLon !== undefined) next.weatherLon = clampNum(patch.weatherLon, -180, 180, current.weatherLon);
+  if (typeof patch.weatherPosition === 'string' && corners.has(patch.weatherPosition as OverlayCorner)) {
+    next.weatherPosition = patch.weatherPosition as OverlayCorner;
+  }
+
+  if (typeof patch.showMetadata === 'boolean') next.showMetadata = patch.showMetadata;
+  if (typeof patch.metadataPosition === 'string' && corners.has(patch.metadataPosition as OverlayCorner)) {
+    next.metadataPosition = patch.metadataPosition as OverlayCorner;
+  }
+  if (Array.isArray(patch.metadataFields)) {
+    next.metadataFields = patch.metadataFields.filter(
+      (f): f is MetadataField => typeof f === 'string' && metaFields.has(f as MetadataField)
+    );
+  }
+
+  if (typeof patch.nightDimEnabled === 'boolean') next.nightDimEnabled = patch.nightDimEnabled;
+  if (patch.nightDimStart !== undefined) next.nightDimStart = sanitizeTime(patch.nightDimStart, current.nightDimStart);
+  if (patch.nightDimEnd !== undefined) next.nightDimEnd = sanitizeTime(patch.nightDimEnd, current.nightDimEnd);
+  if (patch.nightDimOpacity !== undefined) {
+    next.nightDimOpacity = clampNum(patch.nightDimOpacity, 0.1, 0.85, current.nightDimOpacity);
+  }
+  if (typeof patch.pixelShiftEnabled === 'boolean') next.pixelShiftEnabled = patch.pixelShiftEnabled;
+  if (patch.pixelShiftIntervalSec !== undefined) {
+    next.pixelShiftIntervalSec = clampNum(patch.pixelShiftIntervalSec, 30, 600, current.pixelShiftIntervalSec);
+  }
+
+  return next;
+}
+
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: {
+    fileSize: MAX_SINGLE_FILE_BYTES,
+    files: MAX_UPLOAD_FILES,
+  },
+  fileFilter: (_req, file, cb) => {
+    const ext = path.extname(file.originalname).toLowerCase();
+    const isAllowed =
+      ALLOWED_IMAGE_EXTENSIONS.has(ext) ||
+      ext === '.zip' ||
+      ALLOWED_MIME_TYPES.has((file.mimetype || '').toLowerCase());
+    if (!isAllowed) {
+      cb(new Error(`Unsupported file type: ${file.originalname}`));
+      return;
+    }
+    cb(null, true);
+  },
+});
+
+async function startServer(): Promise<void> {
+  const app = express();
+  app.disable('x-powered-by');
+  app.use(express.json({ limit: '4mb' }));
+
+  app.get('/api/health', (_req: Request, res: Response) => {
+    res.json({
+      status: 'ok',
+      photos: state.photos.length,
+      galleries: state.galleries.length,
+      displays: countConnectedDisplays(),
+    });
+  });
+
+  app.get('/api/events', (req: Request, res: Response) => {
+    const role = req.query.role === 'manager' ? 'manager' : 'display';
+    const clientId = crypto.randomUUID();
+
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders?.();
+
+    sseClients.set(clientId, { id: clientId, role, res });
+
+    res.write(`event: init\ndata: ${JSON.stringify(publicState())}\n\n`);
+    broadcast('presence', { connectedDisplays: countConnectedDisplays() });
+
+    const keepAlive = setInterval(() => {
+      try {
+        res.write(': ping\n\n');
+      } catch {
+        clearInterval(keepAlive);
+      }
+    }, 25000);
+
+    req.on('close', () => {
+      clearInterval(keepAlive);
+      sseClients.delete(clientId);
+      broadcast('presence', { connectedDisplays: countConnectedDisplays() });
+    });
+  });
+
+  app.get('/api/state', (_req: Request, res: Response) => {
+    res.json(publicState());
+  });
+
+  app.get('/api/uploads/:filename', (req: Request, res: Response) => {
+    const rawName = String(req.params.filename || '');
+    const safeName = path.basename(rawName);
+    if (!safeName || safeName !== rawName || safeName.includes('..')) {
+      res.status(400).json({ error: 'Invalid filename' });
+      return;
+    }
+    const ext = path.extname(safeName).toLowerCase();
+    if (!ALLOWED_IMAGE_EXTENSIONS.has(ext)) {
+      res.status(400).json({ error: 'Unsupported file type' });
+      return;
+    }
+    const resolved = path.resolve(UPLOAD_DIR, safeName);
+    if (!resolved.startsWith(UPLOAD_DIR + path.sep) || !fs.existsSync(resolved)) {
+      res.status(404).json({ error: 'Image not found' });
+      return;
+    }
+    res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+    res.sendFile(resolved);
+  });
+
+  app.patch('/api/settings', (req: Request, res: Response) => {
+    const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    state.settings = sanitizeSettingsPatch(body, state.settings);
+    persistAndBroadcast('settings:updated', {
+      settings: state.settings,
+      version: state.version,
+    });
+    res.json({ settings: state.settings, version: state.version });
+  });
+
+  app.post('/api/command', (req: Request, res: Response) => {
+    const allowed = new Set<RemoteCommandType>([
+      'next_spread',
+      'swap_panel',
+      'pause',
+      'resume',
+      'toggle_pause',
+      'reload',
+    ]);
+    const command = req.body?.command as RemoteCommandType;
+    if (!allowed.has(command)) {
+      res.status(400).json({ error: 'Invalid remote command' });
+      return;
+    }
+    if (command === 'pause') {
+      state.settings.paused = true;
+      persistAndBroadcast('settings:updated', { settings: state.settings, version: state.version });
+    } else if (command === 'resume') {
+      state.settings.paused = false;
+      persistAndBroadcast('settings:updated', { settings: state.settings, version: state.version });
+    } else if (command === 'toggle_pause') {
+      state.settings.paused = !state.settings.paused;
+      persistAndBroadcast('settings:updated', { settings: state.settings, version: state.version });
+    }
+    broadcast('command', { command, at: Date.now() });
+    res.json({ ok: true, command, paused: state.settings.paused });
+  });
+
+  app.post('/api/galleries', (req: Request, res: Response) => {
+    const name = typeof req.body?.name === 'string' ? req.body.name.trim().slice(0, 80) : '';
+    const description =
+      typeof req.body?.description === 'string' ? req.body.description.trim().slice(0, 240) : '';
+    if (!name) {
+      res.status(400).json({ error: 'Gallery name is required' });
+      return;
+    }
+    const gallery: Gallery = {
+      id: `gal-${crypto.randomUUID()}`,
+      name,
+      description,
+      createdAt: new Date().toISOString(),
+      coverPhotoId: null,
+    };
+    state.galleries.push(gallery);
+    persistAndBroadcast('library:updated', publicState());
+    res.status(201).json(gallery);
+  });
+
+  app.patch('/api/galleries/:id', (req: Request, res: Response) => {
+    const id = String(req.params.id);
+    const gallery = state.galleries.find((g) => g.id === id);
+    if (!gallery) {
+      res.status(404).json({ error: 'Gallery not found' });
+      return;
+    }
+    if (typeof req.body?.name === 'string' && req.body.name.trim()) {
+      gallery.name = req.body.name.trim().slice(0, 80);
+    }
+    if (typeof req.body?.description === 'string') {
+      gallery.description = req.body.description.trim().slice(0, 240);
+    }
+    if (req.body?.coverPhotoId === null || typeof req.body?.coverPhotoId === 'string') {
+      gallery.coverPhotoId = req.body.coverPhotoId;
+    }
+    persistAndBroadcast('library:updated', publicState());
+    res.json(gallery);
+  });
+
+  app.delete('/api/galleries/:id', (req: Request, res: Response) => {
+    const id = String(req.params.id);
+    const exists = state.galleries.some((g) => g.id === id);
+    if (!exists) {
+      res.status(404).json({ error: 'Gallery not found' });
+      return;
+    }
+    state.galleries = state.galleries.filter((g) => g.id !== id);
+    state.photos = state.photos.map((p) => ({
+      ...p,
+      galleryIds: p.galleryIds.filter((gid) => gid !== id),
+    }));
+    state.schedules = state.schedules.filter((s) => s.galleryId !== id);
+    if (state.settings.activeGalleryId === id) {
+      state.settings.activeGalleryId = null;
+      if (state.settings.playbackMode === 'gallery') {
+        state.settings.playbackMode = 'shuffle_all';
+      }
+    }
+    persistAndBroadcast('library:updated', publicState());
+    res.json({ ok: true });
+  });
+
+  app.put('/api/schedules', (req: Request, res: Response) => {
+    const rawRules = Array.isArray(req.body?.schedules) ? req.body.schedules : null;
+    if (!rawRules) {
+      res.status(400).json({ error: 'Expected schedules array' });
+      return;
+    }
+    const validGalleryIds = new Set(state.galleries.map((g) => g.id));
+    const sanitized: ScheduleRule[] = [];
+    for (const r of rawRules) {
+      if (!r || typeof r !== 'object') continue;
+      if (typeof r.galleryId !== 'string' || !validGalleryIds.has(r.galleryId)) continue;
+      const days: number[] = Array.isArray(r.daysOfWeek)
+        ? r.daysOfWeek.filter((d: unknown): d is number => typeof d === 'number' && d >= 0 && d <= 6)
+        : [0, 1, 2, 3, 4, 5, 6];
+      sanitized.push({
+        id: typeof r.id === 'string' && r.id.trim() ? r.id.trim().slice(0, 64) : `sched-${crypto.randomUUID()}`,
+        galleryId: r.galleryId,
+        label: typeof r.label === 'string' && r.label.trim() ? r.label.trim().slice(0, 80) : 'Scheduled Gallery',
+        daysOfWeek: days.length > 0 ? Array.from(new Set<number>(days)).sort((a, b) => a - b) : [0, 1, 2, 3, 4, 5, 6],
+        startTime: sanitizeTime(r.startTime, '08:00'),
+        endTime: sanitizeTime(r.endTime, '20:00'),
+        enabled: Boolean(r.enabled),
+      });
+    }
+    state.schedules = sanitized;
+    persistAndBroadcast('library:updated', publicState());
+    res.json({ schedules: state.schedules });
+  });
+
+  app.post('/api/upload', upload.array('files', MAX_UPLOAD_FILES), async (req: Request, res: Response) => {
+    const files = (req.files as Express.Multer.File[]) || [];
+    if (files.length === 0) {
+      res.status(400).json({ error: 'No files uploaded' });
+      return;
+    }
+
+    const sourceParam: PhotoSource = req.body?.source === 'drive' ? 'drive' : 'upload';
+    const validGalleryIds = new Set(state.galleries.map((g) => g.id));
+    let galleryIds: string[] = [];
+    if (typeof req.body?.galleryIds === 'string' && req.body.galleryIds.trim()) {
+      try {
+        const parsed = JSON.parse(req.body.galleryIds);
+        if (Array.isArray(parsed)) {
+          galleryIds = parsed.filter((id): id is string => typeof id === 'string' && validGalleryIds.has(id));
+        }
+      } catch {
+        galleryIds = req.body.galleryIds
+          .split(',')
+          .map((s: string) => s.trim())
+          .filter((id: string) => validGalleryIds.has(id));
+      }
+    }
+
+    const added: PhotoItem[] = [];
+    const skipped: string[] = [];
+
+    for (const file of files) {
+      const ext = path.extname(file.originalname).toLowerCase();
+      if (ext === '.zip') {
+        try {
+          const zip = new AdmZip(file.buffer);
+          const entries = zip.getEntries();
+          if (entries.length > MAX_ZIP_ENTRIES * 2) {
+            skipped.push(`${file.originalname} (archive has too many entries)`);
+            continue;
+          }
+          let extractedCount = 0;
+          let totalBytes = 0;
+          for (const entry of entries) {
+            if (entry.isDirectory) continue;
+            const entryName = entry.entryName;
+            if (entryName.includes('__MACOSX') || path.basename(entryName).startsWith('.')) {
+              continue;
+            }
+            const entryExt = path.extname(entryName).toLowerCase();
+            if (!ALLOWED_IMAGE_EXTENSIONS.has(entryExt)) continue;
+            if (entry.header.size > MAX_ZIP_ENTRY_BYTES) {
+              skipped.push(`${path.basename(entryName)} (exceeds 25 MB limit)`);
+              continue;
+            }
+            if (extractedCount >= MAX_ZIP_ENTRIES || totalBytes + entry.header.size > MAX_ZIP_TOTAL_BYTES) {
+              skipped.push(`${path.basename(entryName)} (archive extraction limit reached)`);
+              break;
+            }
+            const buf = entry.getData();
+            totalBytes += buf.length;
+            const saved = await saveImageBuffer(buf, path.basename(entryName), galleryIds, sourceParam);
+            if (saved) {
+              added.push(saved);
+              extractedCount += 1;
+            } else {
+              skipped.push(path.basename(entryName));
+            }
+          }
+        } catch (err) {
+          console.warn('ZIP extraction failed:', err);
+          skipped.push(`${file.originalname} (invalid zip archive)`);
+        }
+      } else {
+        const saved = await saveImageBuffer(file.buffer, file.originalname, galleryIds, sourceParam);
+        if (saved) {
+          added.push(saved);
+        } else {
+          skipped.push(file.originalname);
+        }
+      }
+    }
+
+    if (added.length > 0) {
+      state.photos.unshift(...added);
+      persistAndBroadcast('library:updated', publicState());
+    }
+
+    res.status(201).json({
+      addedCount: added.length,
+      added,
+      skipped,
+    });
+  });
+
+  app.patch('/api/photos/:id', (req: Request, res: Response) => {
+    const id = String(req.params.id);
+    const photo = state.photos.find((p) => p.id === id);
+    if (!photo) {
+      res.status(404).json({ error: 'Photo not found' });
+      return;
+    }
+    if (typeof req.body?.title === 'string' && req.body.title.trim()) {
+      photo.title = req.body.title.trim().slice(0, 120);
+    }
+    if (Array.isArray(req.body?.galleryIds)) {
+      const valid = new Set(state.galleries.map((g) => g.id));
+      photo.galleryIds = req.body.galleryIds.filter(
+        (gid: unknown): gid is string => typeof gid === 'string' && valid.has(gid)
+      );
+    }
+    persistAndBroadcast('library:updated', publicState());
+    res.json(photo);
+  });
+
+  app.post('/api/photos/bulk-assign', (req: Request, res: Response) => {
+    const photoIds = Array.isArray(req.body?.photoIds) ? (req.body.photoIds as string[]) : [];
+    const galleryId = typeof req.body?.galleryId === 'string' ? req.body.galleryId : '';
+    const action = req.body?.action === 'remove' ? 'remove' : 'add';
+    if (!state.galleries.some((g) => g.id === galleryId)) {
+      res.status(400).json({ error: 'Invalid gallery id' });
+      return;
+    }
+    const idSet = new Set(photoIds);
+    for (const photo of state.photos) {
+      if (!idSet.has(photo.id)) continue;
+      if (action === 'add' && !photo.galleryIds.includes(galleryId)) {
+        photo.galleryIds.push(galleryId);
+      } else if (action === 'remove') {
+        photo.galleryIds = photo.galleryIds.filter((g) => g !== galleryId);
+      }
+    }
+    persistAndBroadcast('library:updated', publicState());
+    res.json({ ok: true });
+  });
+
+  app.post('/api/photos/bulk-delete', (req: Request, res: Response) => {
+    const photoIds = Array.isArray(req.body?.photoIds) ? (req.body.photoIds as string[]) : [];
+    const idSet = new Set(photoIds);
+    const removed = state.photos.filter((p) => idSet.has(p.id));
+    for (const photo of removed) {
+      safeUnlinkUpload(photo.url);
+    }
+    state.photos = state.photos.filter((p) => !idSet.has(p.id));
+    persistAndBroadcast('library:updated', publicState());
+    res.json({ deletedCount: removed.length });
+  });
+
+  app.delete('/api/photos/:id', (req: Request, res: Response) => {
+    const id = String(req.params.id);
+    const target = state.photos.find((p) => p.id === id);
+    if (!target) {
+      res.status(404).json({ error: 'Photo not found' });
+      return;
+    }
+    safeUnlinkUpload(target.url);
+    state.photos = state.photos.filter((p) => p.id !== id);
+    persistAndBroadcast('library:updated', publicState());
+    res.json({ ok: true });
+  });
+
+  app.post('/api/reset-samples', (_req: Request, res: Response) => {
+    const seed = buildSeedState();
+    const existingUrls = new Set(state.photos.map((p) => p.url));
+    let restored = 0;
+    for (const sp of seed.photos) {
+      if (!existingUrls.has(sp.url)) {
+        state.photos.push(sp);
+        restored += 1;
+      }
+    }
+    for (const sg of seed.galleries) {
+      if (!state.galleries.some((g) => g.id === sg.id)) {
+        state.galleries.push(sg);
+      }
+    }
+    persistAndBroadcast('library:updated', publicState());
+    res.json({ restored, total: state.photos.length });
+  });
+
+  app.get('/api/weather/search', async (req: Request, res: Response) => {
+    const q = typeof req.query.q === 'string' ? req.query.q.trim().slice(0, 80) : '';
+    if (q.length < 2) {
+      res.json({ results: [] });
+      return;
+    }
+    try {
+      const url = new URL('https://geocoding-api.open-meteo.com/v1/search');
+      url.searchParams.set('name', q);
+      url.searchParams.set('count', '6');
+      url.searchParams.set('language', 'en');
+      url.searchParams.set('format', 'json');
+      const upstream = await fetch(url.toString(), { signal: AbortSignal.timeout(7000) });
+      if (!upstream.ok) {
+        res.status(502).json({ error: 'Weather geocoding unavailable' });
+        return;
+      }
+      const data = (await upstream.json()) as {
+        results?: Array<{
+          name: string;
+          country?: string;
+          admin1?: string;
+          latitude: number;
+          longitude: number;
+        }>;
+      };
+      const results = (data.results || []).map((r) => ({
+        name: r.name,
+        country: r.country || '',
+        admin1: r.admin1,
+        latitude: r.latitude,
+        longitude: r.longitude,
+      }));
+      res.json({ results });
+    } catch {
+      res.status(502).json({ error: 'Unable to reach weather geocoding service' });
+    }
+  });
+
+  app.get('/api/weather', async (req: Request, res: Response) => {
+    const latRaw = Number.parseFloat(String(req.query.lat ?? state.settings.weatherLat));
+    const lonRaw = Number.parseFloat(String(req.query.lon ?? state.settings.weatherLon));
+    const unit: 'C' | 'F' = req.query.unit === 'F' ? 'F' : req.query.unit === 'C' ? 'C' : state.settings.weatherUnit;
+    const city =
+      typeof req.query.city === 'string' && req.query.city.trim()
+        ? req.query.city.trim().slice(0, 80)
+        : state.settings.weatherCity;
+
+    if (!Number.isFinite(latRaw) || !Number.isFinite(lonRaw) || latRaw < -90 || latRaw > 90 || lonRaw < -180 || lonRaw > 180) {
+      res.status(400).json({ error: 'Invalid coordinates' });
+      return;
+    }
+
+    const cacheKey = `${latRaw.toFixed(2)},${lonRaw.toFixed(2)},${unit}`;
+    const cached = weatherCache.get(cacheKey);
+    if (cached && cached.expiresAt > Date.now()) {
+      res.json({ ...cached.data, city });
+      return;
+    }
+
+    try {
+      const url = new URL('https://api.open-meteo.com/v1/forecast');
+      url.searchParams.set('latitude', latRaw.toFixed(4));
+      url.searchParams.set('longitude', lonRaw.toFixed(4));
+      url.searchParams.set(
+        'current',
+        'temperature_2m,relative_humidity_2m,apparent_temperature,is_day,weather_code,wind_speed_10m'
+      );
+      url.searchParams.set('temperature_unit', unit === 'F' ? 'fahrenheit' : 'celsius');
+      url.searchParams.set('wind_speed_unit', unit === 'F' ? 'mph' : 'kmh');
+      const upstream = await fetch(url.toString(), { signal: AbortSignal.timeout(7000) });
+      if (!upstream.ok) {
+        res.status(502).json({ error: 'Weather service unavailable' });
+        return;
+      }
+      const json = (await upstream.json()) as {
+        current?: {
+          temperature_2m: number;
+          apparent_temperature: number;
+          relative_humidity_2m: number;
+          is_day: number;
+          weather_code: number;
+          wind_speed_10m: number;
+        };
+      };
+      if (!json.current) {
+        res.status(502).json({ error: 'Missing weather data' });
+        return;
+      }
+      const payload: WeatherData = {
+        city,
+        temperature: Math.round(json.current.temperature_2m),
+        apparentTemperature: Math.round(json.current.apparent_temperature),
+        humidity: Math.round(json.current.relative_humidity_2m),
+        windSpeed: Math.round(json.current.wind_speed_10m),
+        weatherCode: json.current.weather_code,
+        condition: wmoConditionText(json.current.weather_code),
+        isDay: json.current.is_day === 1,
+        unit,
+        updatedAt: new Date().toISOString(),
+      };
+      weatherCache.set(cacheKey, { data: payload, expiresAt: Date.now() + 20 * 60 * 1000 });
+      res.json(payload);
+    } catch {
+      res.status(502).json({ error: 'Unable to fetch weather forecast' });
+    }
+  });
+
+  // Upload error handler
+  app.use((err: Error, _req: Request, res: Response, _next: NextFunction) => {
+    console.error('Server error:', err.message);
+    if (err instanceof multer.MulterError) {
+      res.status(400).json({ error: err.message });
+      return;
+    }
+    res.status(400).json({ error: err.message || 'Request failed' });
+  });
+
+  if (process.env.NODE_ENV !== 'production') {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.join(__dirname, 'dist');
+    app.use(express.static(distDir));
+    app.get('*', (req: Request, res: Response) => {
+      if (req.path.startsWith('/api/')) {
+        res.status(404).json({ error: 'API route not found' });
+        return;
+      }
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  }
+
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`Folio server running on http://0.0.0.0:${PORT} (data: ${DATA_DIR})`);
+  });
+}
+
+startServer().catch((err) => {
+  console.error('Failed to start Folio server:', err);
+  process.exit(1);
+});

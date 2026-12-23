@@ -1,0 +1,25 @@
+name: "Folio Gallery"
+description: "Minimalist magazine-style digital art gallery and screensaver with dynamic aspect-ratio layouts, live remote management, weather and EXIF overlays."
+version: "1.0.0"
+slug: "folio_gallery"
+arch:
+  - amd64
+  - aarch64
+  - armv7
+init: false
+startup: application
+boot: auto
+ports:
+  3000/tcp: 3000
+ports_description:
+  3000/tcp: "Folio slideshow and remote management web interface"
+ingress: true
+ingress_port: 3000
+panel_icon: "mdi:image-multiple-outline"
+panel_title: "Folio"
+map:
+  - media:ro
+options:
+  port: 3000
+schema:
+  port: port
