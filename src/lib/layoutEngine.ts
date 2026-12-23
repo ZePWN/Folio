@@ -211,6 +211,7 @@ export interface SpreadSlot {
   photo: PhotoItem;
   revision: number;
   direction: 'left' | 'right' | 'up' | 'down';
+  enterOnMount?: boolean;
 }
 
 export function pickBestPhotoForCell(
@@ -264,3 +265,204 @@ export function buildMagazineSpread(
 export function nextSwapDirection(seed: number): 'left' | 'right' | 'up' | 'down' {
   return DIRECTIONS[seed % DIRECTIONS.length];
 }
+
+export interface SplitResult {
+  nextSlots: SpreadSlot[];
+  croppedIndex: number;
+  insertedIndex: number;
+  newPhotoId: string;
+}
+
+/**
+ * Smoothly crops one existing frame to introduce a newly aspect-matched panel in the carved space.
+ * Preserves the cropped slot's cell.id so CSS transitions smoothly animate its frame bounds.
+ */
+export function splitSlotToIntroducePanel(
+  slots: SpreadSlot[],
+  pool: PhotoItem[],
+  viewportW: number,
+  viewportH: number,
+  recentPhotoIds: Set<string>,
+  newCellId: string,
+  newRevision: number,
+  avoidIndex: number | null = null
+): SplitResult | null {
+  if (slots.length === 0 || pool.length <= slots.length) return null;
+
+  const eligible = slots
+    .map((slot, idx) => {
+      const pxW = slot.cell.w * viewportW;
+      const pxH = slot.cell.h * viewportH;
+      const canSplitV = pxW >= 440 && slot.cell.w >= 0.44;
+      const canSplitH = pxH >= 360 && slot.cell.h >= 0.54;
+      return { slot, idx, pxW, pxH, canSplitV, canSplitH, area: slot.cell.w * slot.cell.h };
+    })
+    .filter((item) => item.canSplitV || item.canSplitH);
+
+  if (eligible.length === 0) return null;
+
+  // Prefer cropping a resting panel rather than one currently performing Ken Burns
+  const preferred = eligible.filter((item) => item.idx !== avoidIndex);
+  const candidates = preferred.length > 0 ? preferred : eligible;
+
+  // Pick among the larger frames so splits look balanced and editorial
+  candidates.sort((a, b) => b.area - a.area);
+  const topPool = candidates.slice(0, Math.min(2, candidates.length));
+  const chosen = topPool[Math.floor(Math.random() * topPool.length)];
+
+  let splitVertical: boolean;
+  if (chosen.canSplitV && chosen.canSplitH) {
+    if (chosen.pxW > chosen.pxH * 1.12) splitVertical = true;
+    else if (chosen.pxH > chosen.pxW * 1.12) splitVertical = false;
+    else splitVertical = Math.random() < 0.5;
+  } else {
+    splitVertical = chosen.canSplitV;
+  }
+
+  const ratios = [0.46, 0.5, 0.54, 0.58];
+  const f = ratios[Math.floor(Math.random() * ratios.length)];
+  const keepFirst = Math.random() < 0.5;
+  const c = chosen.slot.cell;
+
+  let croppedCell: CellRect;
+  let newCell: CellRect;
+  let enterDirection: 'left' | 'right' | 'up' | 'down';
+
+  if (splitVertical) {
+    const leftRect = { x: c.x, y: c.y, w: c.w * f, h: c.h };
+    const rightRect = { x: c.x + c.w * f, y: c.y, w: c.w * (1 - f), h: c.h };
+    if (keepFirst) {
+      croppedCell = { ...leftRect, id: c.id };
+      newCell = { ...rightRect, id: newCellId };
+      enterDirection = 'left'; // Slides in from the right edge
+    } else {
+      croppedCell = { ...rightRect, id: c.id };
+      newCell = { ...leftRect, id: newCellId };
+      enterDirection = 'right'; // Slides in from the left edge
+    }
+  } else {
+    const topRect = { x: c.x, y: c.y, w: c.w, h: c.h * f };
+    const bottomRect = { x: c.x, y: c.y + c.h * f, w: c.w, h: c.h * (1 - f) };
+    if (keepFirst) {
+      croppedCell = { ...topRect, id: c.id };
+      newCell = { ...bottomRect, id: newCellId };
+      enterDirection = 'up'; // Slides in from the bottom edge
+    } else {
+      croppedCell = { ...bottomRect, id: c.id };
+      newCell = { ...topRect, id: newCellId };
+      enterDirection = 'down'; // Slides in from the top edge
+    }
+  }
+
+  const excludeIds = new Set(slots.map((s) => s.photo.id));
+  const newRatio = cellAspectRatio(newCell, viewportW, viewportH);
+  const newPhoto = pickBestPhotoForCell(newRatio, pool, excludeIds, recentPhotoIds);
+
+  const nextSlots: SpreadSlot[] = slots.map((s, idx) =>
+    idx === chosen.idx ? { ...s, cell: croppedCell, enterOnMount: false } : s
+  );
+  nextSlots.push({
+    cell: newCell,
+    photo: newPhoto,
+    revision: newRevision,
+    direction: enterDirection,
+    enterOnMount: true,
+  });
+
+  return {
+    nextSlots,
+    croppedIndex: chosen.idx,
+    insertedIndex: nextSlots.length - 1,
+    newPhotoId: newPhoto.id,
+  };
+}
+
+export interface MergeResult {
+  nextSlots: SpreadSlot[];
+  removedSlot: SpreadSlot;
+  expandedIndex: number;
+}
+
+/**
+ * Merges two adjacent frames sharing an exact edge so one exits cleanly while its neighbor
+ * smoothly expands to reclaim the full combined rectangle.
+ */
+export function mergeAdjacentSlot(
+  slots: SpreadSlot[],
+  preferredRemoveIndex: number | null = null
+): MergeResult | null {
+  if (slots.length <= 2) return null;
+  const eps = 0.005;
+
+  const pairs: Array<{ keepIdx: number; removeIdx: number; unionRect: { x: number; y: number; w: number; h: number } }> = [];
+
+  for (let i = 0; i < slots.length; i += 1) {
+    for (let j = i + 1; j < slots.length; j += 1) {
+      const a = slots[i].cell;
+      const b = slots[j].cell;
+
+      let unionRect: { x: number; y: number; w: number; h: number } | null = null;
+      // Stacked vertically (same x & w, touching top/bottom)
+      if (
+        Math.abs(a.x - b.x) < eps &&
+        Math.abs(a.w - b.w) < eps &&
+        (Math.abs(a.y + a.h - b.y) < eps || Math.abs(b.y + b.h - a.y) < eps)
+      ) {
+        unionRect = {
+          x: Math.min(a.x, b.x),
+          y: Math.min(a.y, b.y),
+          w: a.w,
+          h: a.h + b.h,
+        };
+      }
+      // Side by side horizontally (same y & h, touching left/right)
+      else if (
+        Math.abs(a.y - b.y) < eps &&
+        Math.abs(a.h - b.h) < eps &&
+        (Math.abs(a.x + a.w - b.x) < eps || Math.abs(b.x + b.w - a.x) < eps)
+      ) {
+        unionRect = {
+          x: Math.min(a.x, b.x),
+          y: Math.min(a.y, b.y),
+          w: a.w + b.w,
+          h: a.h,
+        };
+      }
+
+      if (unionRect) {
+        pairs.push({ keepIdx: i, removeIdx: j, unionRect });
+        pairs.push({ keepIdx: j, removeIdx: i, unionRect });
+      }
+    }
+  }
+
+  if (pairs.length === 0) return null;
+
+  const matchingPreferred =
+    preferredRemoveIndex !== null
+      ? pairs.filter((p) => p.removeIdx === preferredRemoveIndex)
+      : [];
+  const pool = matchingPreferred.length > 0 ? matchingPreferred : pairs;
+  const chosen = pool[Math.floor(Math.random() * pool.length)];
+
+  const removedSlot = slots[chosen.removeIdx];
+  const nextSlots: SpreadSlot[] = [];
+  let expandedIndex = 0;
+
+  for (let i = 0; i < slots.length; i += 1) {
+    if (i === chosen.removeIdx) continue;
+    if (i === chosen.keepIdx) {
+      expandedIndex = nextSlots.length;
+      nextSlots.push({
+        ...slots[i],
+        cell: { ...chosen.unionRect, id: slots[i].cell.id },
+        enterOnMount: false,
+      });
+    } else {
+      nextSlots.push(slots[i]);
+    }
+  }
+
+  return { nextSlots, removedSlot, expandedIndex };
+}
+

@@ -13,9 +13,11 @@ import {
 import {
   buildMagazineSpread,
   cellAspectRatio,
+  mergeAdjacentSlot,
   nextSwapDirection,
   pickBestPhotoForCell,
   pickTemplate,
+  splitSlotToIntroducePanel,
 } from '../lib/layoutEngine';
 import type { SpreadSlot } from '../lib/layoutEngine';
 import { isNightDimActive, resolvePlayablePhotos } from '../shared/types';
@@ -38,12 +40,18 @@ interface SlideshowCanvasProps {
   lastCommand: { command: RemoteCommandType; at: number } | null;
 }
 
+interface KenBurnsSpec {
+  transform: string;
+  durationSec: number;
+}
+
 interface SlideLayer {
   key: string;
   photo: PhotoItem;
   entering: boolean;
   exiting: boolean;
   direction: 'left' | 'right' | 'up' | 'down';
+  kbSpec: KenBurnsSpec | null;
 }
 
 function getInitialTransform(style: TransitionStyle, direction: 'left' | 'right' | 'up' | 'down'): string {
@@ -82,7 +90,9 @@ const MosaicPanel: React.FC<{
   radiusPx: number;
   transitionStyle: TransitionStyle;
   transitionDurationMs: number;
-  kenBurns: boolean;
+  kenBurnsActive: boolean;
+  kenBurnsIntensity: number;
+  kenBurnsDurationSec: number;
   paused: boolean;
 }> = ({
   slot,
@@ -90,20 +100,42 @@ const MosaicPanel: React.FC<{
   radiusPx,
   transitionStyle,
   transitionDurationMs,
-  kenBurns,
+  kenBurnsActive,
+  kenBurnsIntensity,
+  kenBurnsDurationSec,
   paused,
 }) => {
   const [layers, setLayers] = useState<SlideLayer[]>([
     {
       key: `${slot.photo.id}-${slot.revision}`,
       photo: slot.photo,
-      entering: false,
+      entering: Boolean(slot.enterOnMount),
       exiting: false,
       direction: slot.direction,
+      kbSpec: null,
     },
   ]);
   const [failedIds, setFailedIds] = useState<Set<string>>(() => new Set());
   const activeKeyRef = useRef(`${slot.photo.id}-${slot.revision}`);
+
+  // Smoothly animate newly introduced split panels on mount
+  useEffect(() => {
+    if (!slot.enterOnMount) return;
+    let innerRaf = 0;
+    const outerRaf = requestAnimationFrame(() => {
+      innerRaf = requestAnimationFrame(() => {
+        setLayers((prev) =>
+          prev.map((layer) => (layer.entering ? { ...layer, entering: false } : layer))
+        );
+      });
+    });
+    return () => {
+      cancelAnimationFrame(outerRaf);
+      cancelAnimationFrame(innerRaf);
+    };
+    // Run strictly on initial mount of this panel
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   useEffect(() => {
     const incomingKey = `${slot.photo.id}-${slot.revision}`;
@@ -114,6 +146,7 @@ const MosaicPanel: React.FC<{
       const latest = prev[prev.length - 1];
       const next: SlideLayer[] = [];
       if (latest) {
+        // Preserve latest.kbSpec intact so the exiting photo holds its Ken Burns pose without snapping back
         next.push({ ...latest, entering: false, exiting: true, direction: slot.direction });
       }
       next.push({
@@ -122,12 +155,14 @@ const MosaicPanel: React.FC<{
         entering: true,
         exiting: false,
         direction: slot.direction,
+        kbSpec: null,
       });
       return next;
     });
 
-    const raf = requestAnimationFrame(() => {
-      requestAnimationFrame(() => {
+    let innerRaf = 0;
+    const outerRaf = requestAnimationFrame(() => {
+      innerRaf = requestAnimationFrame(() => {
         setLayers((prev) =>
           prev.map((layer) =>
             layer.key === incomingKey ? { ...layer, entering: false } : layer
@@ -138,19 +173,55 @@ const MosaicPanel: React.FC<{
 
     const cleanup = window.setTimeout(() => {
       setLayers((prev) => prev.filter((layer) => !layer.exiting || layer.key === incomingKey));
-    }, transitionDurationMs + 120);
+    }, transitionDurationMs + 140);
 
     return () => {
-      cancelAnimationFrame(raf);
+      cancelAnimationFrame(outerRaf);
+      cancelAnimationFrame(innerRaf);
       window.clearTimeout(cleanup);
     };
   }, [slot.photo, slot.revision, slot.direction, transitionDurationMs]);
+
+  // Engage one-way Ken Burns motion when this single panel holds focus.
+  // Once engaged on a layer, kbSpec is never cleared so the outgoing image never snaps back.
+  useEffect(() => {
+    if (!kenBurnsActive || paused || kenBurnsIntensity <= 0) return;
+
+    const currentKey = `${slot.photo.id}-${slot.revision}`;
+    const factor = Math.max(0, Math.min(1, kenBurnsIntensity / 100));
+    const scale = 1 + factor * 0.14;
+    const signX = slot.revision % 2 === 0 ? -1 : 1;
+    const signY = slot.revision % 3 === 0 ? 1 : -1;
+    const tx = signX * factor * 2.1;
+    const ty = signY * factor * 1.4;
+    const spec: KenBurnsSpec = {
+      transform: `scale(${scale.toFixed(4)}) translate3d(${tx.toFixed(2)}%, ${ty.toFixed(2)}%, 0)`,
+      durationSec: Math.max(3.5, kenBurnsDurationSec),
+    };
+
+    let innerRaf = 0;
+    const outerRaf = requestAnimationFrame(() => {
+      innerRaf = requestAnimationFrame(() => {
+        setLayers((prev) =>
+          prev.map((layer) => {
+            if (layer.key !== currentKey || layer.exiting || layer.kbSpec) return layer;
+            return { ...layer, kbSpec: spec };
+          })
+        );
+      });
+    });
+
+    return () => {
+      cancelAnimationFrame(outerRaf);
+      cancelAnimationFrame(innerRaf);
+    };
+  }, [kenBurnsActive, paused, kenBurnsIntensity, kenBurnsDurationSec, slot.photo.id, slot.revision]);
 
   const halfGutter = gutterPx / 2;
 
   return (
     <div
-      className="absolute will-change-transform"
+      className="absolute z-10 bg-[#050505] will-change-transform"
       style={{
         left: `${slot.cell.x * 100}%`,
         top: `${slot.cell.y * 100}%`,
@@ -158,6 +229,7 @@ const MosaicPanel: React.FC<{
         height: `${slot.cell.h * 100}%`,
         padding: `${halfGutter}px`,
         boxSizing: 'border-box',
+        transition: `left ${transitionDurationMs}ms cubic-bezier(0.22, 1, 0.36, 1), top ${transitionDurationMs}ms cubic-bezier(0.22, 1, 0.36, 1), width ${transitionDurationMs}ms cubic-bezier(0.22, 1, 0.36, 1), height ${transitionDurationMs}ms cubic-bezier(0.22, 1, 0.36, 1)`,
       }}
     >
       <div
@@ -204,9 +276,17 @@ const MosaicPanel: React.FC<{
                       return next;
                     });
                   }}
-                  className={`w-full h-full object-cover select-none ${
-                    kenBurns && !paused && !layer.exiting ? 'animate-ken-burns' : ''
-                  }`}
+                  className="w-full h-full object-cover select-none folio-ken-burns-img"
+                  style={
+                    layer.kbSpec
+                      ? {
+                          transform: layer.kbSpec.transform,
+                          transition: `transform ${layer.kbSpec.durationSec}s cubic-bezier(0.2, 0.05, 0.8, 0.95)`,
+                        }
+                      : {
+                          transform: 'scale(1) translate3d(0, 0, 0)',
+                        }
+                  }
                 />
               )}
             </div>
@@ -234,16 +314,25 @@ export const SlideshowCanvas: React.FC<SlideshowCanvasProps> = ({
   const [spreadKey, setSpreadKey] = useState(0);
   const [spreadTransitioning, setSpreadTransitioning] = useState(false);
   const [slots, setSlots] = useState<SpreadSlot[]>([]);
+  const [exitingSlots, setExitingSlots] = useState<Array<{ key: string; slot: SpreadSlot }>>([]);
   const [hudVisible, setHudVisible] = useState(false);
   const [galleryMenuOpen, setGalleryMenuOpen] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [pixelShift, setPixelShift] = useState({ x: 0, y: 0 });
   const [featuredIndex, setFeaturedIndex] = useState(0);
+  const [kenBurnsIndex, setKenBurnsIndex] = useState<number | null>(0);
+  const [beatCycle, setBeatCycle] = useState(0);
 
   const templateIdRef = useRef<string | undefined>(undefined);
   const revisionRef = useRef(1);
+  const dynamicCellIdRef = useRef(1);
+  const slotsRef = useRef<SpreadSlot[]>([]);
   const recentIdsRef = useRef<string[]>([]);
   const swapCountRef = useRef(0);
+  const kenBurnsIndexRef = useRef<number | null>(0);
+  const swapsUntilDoubleRef = useRef(3);
+  const lastBeatWasStillRef = useRef(false);
+  const lastSwappedIdxRef = useRef<number>(-1);
   const hudTimerRef = useRef<number | null>(null);
   const handledCmdAtRef = useRef<number>(0);
 
@@ -304,6 +393,22 @@ export const SlideshowCanvas: React.FC<SlideshowCanvasProps> = ({
     recentIdsRef.current = merged.slice(0, Math.max(maxKeep, 4));
   }, []);
 
+  const chooseNextKenBurnsIndex = useCallback(
+    (slotCount: number, candidates: number[], allowQuietStill = true): number | null => {
+      if (!settings.kenBurns || settings.kenBurnsIntensity <= 0 || slotCount <= 0) {
+        return null;
+      }
+      // Leave ~38% of beats completely still so the flow feels calm and unhurried
+      if (allowQuietStill && Math.random() < 0.38) {
+        return null;
+      }
+      const valid = candidates.filter((i) => i >= 0 && i < slotCount);
+      const poolIndices = valid.length > 0 ? valid : Array.from({ length: slotCount }, (_, i) => i);
+      return poolIndices[Math.floor(Math.random() * poolIndices.length)];
+    },
+    [settings.kenBurns, settings.kenBurnsIntensity]
+  );
+
   const triggerNewSpread = useCallback(
     (animateFade = true) => {
       if (pool.length === 0) {
@@ -333,51 +438,201 @@ export const SlideshowCanvas: React.FC<SlideshowCanvasProps> = ({
         Math.floor(pool.length * 0.65)
       );
 
-      if (animateFade) {
-        setSpreadTransitioning(true);
-        window.setTimeout(() => {
-          setSlots(nextSlots);
-          setSpreadKey((k) => k + 1);
-          setFeaturedIndex(0);
-          swapCountRef.current = 0;
-          requestAnimationFrame(() => setSpreadTransitioning(false));
-        }, Math.min(360, settings.transitionDurationMs * 0.4));
-      } else {
+      const initialKb = chooseNextKenBurnsIndex(
+        nextSlots.length,
+        nextSlots.map((_, i) => i),
+        animateFade // Start active on initial load, allow quiet spreads later
+      );
+
+      const applySpread = () => {
+        setExitingSlots([]);
+        slotsRef.current = nextSlots;
         setSlots(nextSlots);
         setSpreadKey((k) => k + 1);
         setFeaturedIndex(0);
+        kenBurnsIndexRef.current = initialKb;
+        setKenBurnsIndex(initialKb);
         swapCountRef.current = 0;
+        lastBeatWasStillRef.current = false;
+        setBeatCycle((c) => c + 1);
+      };
+
+      if (animateFade) {
+        setSpreadTransitioning(true);
+        window.setTimeout(() => {
+          applySpread();
+          requestAnimationFrame(() => setSpreadTransitioning(false));
+        }, Math.min(360, settings.transitionDurationMs * 0.4));
+      } else {
+        applySpread();
       }
     },
-    [pool, settings.maxPanels, settings.transitionDurationMs, viewport.w, viewport.h, recordRecent]
+    [
+      pool,
+      settings.maxPanels,
+      settings.transitionDurationMs,
+      viewport.w,
+      viewport.h,
+      recordRecent,
+      chooseNextKenBurnsIndex,
+    ]
   );
 
-  const triggerSingleSwap = useCallback(() => {
-    if (pool.length <= 1) return;
-    setSlots((prev) => {
-      if (prev.length === 0) return prev;
-      const slotIdx = Math.floor(Math.random() * prev.length);
-      const target = prev[slotIdx];
-      const excludeIds = new Set(prev.map((s) => s.photo.id));
-      const ratio = cellAspectRatio(target.cell, viewport.w, viewport.h);
-      const recentSet = new Set(recentIdsRef.current.slice(0, Math.max(0, pool.length - prev.length - 1)));
-      const replacement = pickBestPhotoForCell(ratio, pool, excludeIds, recentSet);
-      revisionRef.current += 1;
-      recordRecent([replacement.id], Math.floor(pool.length * 0.65));
-      setFeaturedIndex(slotIdx);
+  const triggerSplitFrame = useCallback(
+    (updateKenBurns = false): boolean => {
+      const prev = slotsRef.current;
+      const effectiveMax = Math.min(Math.max(1, settings.maxPanels), Math.max(1, pool.length));
+      if (prev.length === 0 || prev.length >= effectiveMax || pool.length <= prev.length) {
+        return false;
+      }
 
-      return prev.map((s, idx) =>
-        idx === slotIdx
-          ? {
-              ...s,
-              photo: replacement,
-              revision: revisionRef.current,
-              direction: nextSwapDirection(revisionRef.current),
-            }
-          : s
+      dynamicCellIdRef.current += 1;
+      revisionRef.current += 1;
+      const recentSet = new Set(
+        recentIdsRef.current.slice(0, Math.max(0, pool.length - prev.length - 1))
       );
-    });
-  }, [pool, viewport.w, viewport.h, recordRecent]);
+      const result = splitSlotToIntroducePanel(
+        prev,
+        pool,
+        viewport.w,
+        viewport.h,
+        recentSet,
+        `dyn-${dynamicCellIdRef.current}`,
+        revisionRef.current,
+        kenBurnsIndexRef.current
+      );
+      if (!result) return false;
+
+      slotsRef.current = result.nextSlots;
+      setSlots(result.nextSlots);
+      recordRecent([result.newPhotoId], Math.floor(pool.length * 0.65));
+      setFeaturedIndex(result.insertedIndex);
+
+      if (updateKenBurns) {
+        const calmIndices = result.nextSlots
+          .map((_, idx) => idx)
+          .filter((idx) => idx !== result.insertedIndex && idx !== result.croppedIndex);
+        const nextKb = chooseNextKenBurnsIndex(result.nextSlots.length, calmIndices, true);
+        kenBurnsIndexRef.current = nextKb;
+        setKenBurnsIndex(nextKb);
+      }
+
+      return true;
+    },
+    [pool, settings.maxPanels, viewport.w, viewport.h, recordRecent, chooseNextKenBurnsIndex]
+  );
+
+  const triggerMergeFrame = useCallback(
+    (preferredRemoveIndex: number | null = null): boolean => {
+      const prev = slotsRef.current;
+      const result = mergeAdjacentSlot(prev, preferredRemoveIndex);
+      if (!result) return false;
+
+      const ghostKey = `ghost-${result.removedSlot.cell.id}-${Date.now()}`;
+      setExitingSlots((existing) => [...existing, { key: ghostKey, slot: result.removedSlot }]);
+      window.setTimeout(() => {
+        setExitingSlots((existing) => existing.filter((item) => item.key !== ghostKey));
+      }, settings.transitionDurationMs + 180);
+
+      slotsRef.current = result.nextSlots;
+      setSlots(result.nextSlots);
+
+      const calmIndices = result.nextSlots
+        .map((_, idx) => idx)
+        .filter((idx) => idx !== result.expandedIndex);
+      const nextKb = chooseNextKenBurnsIndex(result.nextSlots.length, calmIndices, true);
+      kenBurnsIndexRef.current = nextKb;
+      setKenBurnsIndex(nextKb);
+      setFeaturedIndex(result.expandedIndex);
+
+      return true;
+    },
+    [settings.transitionDurationMs, chooseNextKenBurnsIndex]
+  );
+
+  const triggerSingleSwap = useCallback(
+    (allowDouble = true) => {
+      const prev = slotsRef.current;
+      if (pool.length <= 1 || prev.length === 0) return;
+
+      // Swap out the panel that just completed its Ken Burns glide, or pick a fresh slot on quiet beats
+      let primaryIdx: number;
+      if (kenBurnsIndexRef.current !== null && kenBurnsIndexRef.current < prev.length) {
+        primaryIdx = kenBurnsIndexRef.current;
+      } else {
+        const freshSlots = prev
+          .map((_, idx) => idx)
+          .filter((idx) => idx !== lastSwappedIdxRef.current);
+        const poolIdx = freshSlots.length > 0 ? freshSlots : prev.map((_, idx) => idx);
+        primaryIdx = poolIdx[Math.floor(Math.random() * poolIdx.length)];
+      }
+      lastSwappedIdxRef.current = primaryIdx;
+
+      // Periodically swap two panels at once (every ~3-4 swaps) when enough panels & photos exist
+      let shouldDouble = false;
+      if (allowDouble && prev.length >= 2 && pool.length >= prev.length + 1) {
+        if (swapsUntilDoubleRef.current <= 1) {
+          shouldDouble = true;
+          swapsUntilDoubleRef.current = 3 + Math.floor(Math.random() * 2);
+        } else {
+          swapsUntilDoubleRef.current -= 1;
+        }
+      }
+
+      const swapIndices = new Set<number>([primaryIdx]);
+      if (shouldDouble) {
+        const otherCandidates = prev
+          .map((_, idx) => idx)
+          .filter((idx) => idx !== primaryIdx);
+        if (otherCandidates.length > 0) {
+          const secondIdx =
+            otherCandidates[Math.floor(Math.random() * otherCandidates.length)];
+          swapIndices.add(secondIdx);
+        }
+      }
+
+      const excludeIds = new Set(prev.map((s) => s.photo.id));
+      const recentSet = new Set(
+        recentIdsRef.current.slice(0, Math.max(0, pool.length - prev.length - swapIndices.size))
+      );
+      const newlyAddedIds: string[] = [];
+
+      const nextSlots = prev.map((s, idx) => {
+        if (!swapIndices.has(idx)) return s;
+        const ratio = cellAspectRatio(s.cell, viewport.w, viewport.h);
+        const replacement = pickBestPhotoForCell(ratio, pool, excludeIds, recentSet);
+        excludeIds.add(replacement.id);
+        newlyAddedIds.push(replacement.id);
+        revisionRef.current += 1;
+        return {
+          ...s,
+          photo: replacement,
+          revision: revisionRef.current,
+          direction: nextSwapDirection(revisionRef.current),
+          enterOnMount: false,
+        };
+      });
+
+      slotsRef.current = nextSlots;
+      setSlots(nextSlots);
+      recordRecent(newlyAddedIds, Math.floor(pool.length * 0.65));
+
+      // Hand the single-frame Ken Burns baton to a calm, settled panel — or leave quiet (null)
+      const settledCandidates = prev
+        .map((_, idx) => idx)
+        .filter((idx) => !swapIndices.has(idx));
+      const nextKbIdx = chooseNextKenBurnsIndex(
+        prev.length,
+        settledCandidates.length > 0 ? settledCandidates : [(primaryIdx + 1) % prev.length],
+        true
+      );
+
+      kenBurnsIndexRef.current = nextKbIdx;
+      setKenBurnsIndex(nextKbIdx);
+      setFeaturedIndex(primaryIdx);
+    },
+    [pool, viewport.w, viewport.h, recordRecent, chooseNextKenBurnsIndex]
+  );
 
   // Build initial spread or rebuild when library/maxPanels/active gallery changes
   useEffect(() => {
@@ -385,7 +640,36 @@ export const SlideshowCanvas: React.FC<SlideshowCanvasProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [poolKey, settings.maxPanels]);
 
-  // Main slideshow cadence loop (single swaps, full spreads, or balanced mix)
+  // Mid-beat dynamic frame-crop introduction:
+  // When e.g. 2 panels are visible and one is animating, occasionally crop the resting frame
+  // midway through the glide to introduce a third image organically.
+  useEffect(() => {
+    const effectiveMax = Math.min(Math.max(1, settings.maxPanels), Math.max(1, pool.length));
+    if (
+      settings.paused ||
+      settings.transitionMode === 'spread' ||
+      kenBurnsIndex === null ||
+      slots.length < 2 ||
+      slots.length >= effectiveMax ||
+      pool.length <= slots.length
+    ) {
+      return;
+    }
+
+    const splitChance = slots.length === 2 ? 0.52 : 0.32;
+    if (Math.random() > splitChance) return;
+
+    const delayMs = Math.max(1800, Math.round(settings.panelIntervalSec * 460));
+    const timer = window.setTimeout(() => {
+      triggerSplitFrame(false);
+    }, delayMs);
+
+    return () => window.clearTimeout(timer);
+    // Re-evaluate only on each new beat or spread
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [beatCycle, settings.paused, settings.transitionMode, settings.panelIntervalSec]);
+
+  // Main slideshow cadence loop with varied, non-repetitive choreography
   useEffect(() => {
     if (settings.paused || pool.length <= 1) return;
 
@@ -399,18 +683,63 @@ export const SlideshowCanvas: React.FC<SlideshowCanvasProps> = ({
         triggerNewSpread(true);
         return;
       }
-      if (settings.transitionMode === 'single') {
-        triggerSingleSwap();
+
+      swapCountRef.current += 1;
+      const swapsBeforeSpread = Math.max(
+        3,
+        Math.round(settings.spreadIntervalSec / Math.max(settings.panelIntervalSec, 3))
+      );
+
+      if (settings.transitionMode === 'mixed' && swapCountRef.current >= swapsBeforeSpread) {
+        triggerNewSpread(true);
         return;
       }
-      // Mixed mode: alternate smooth single-panel swaps with periodic full magazine spread refreshes
-      swapCountRef.current += 1;
-      const swapsBeforeSpread = Math.max(2, Math.round(settings.spreadIntervalSec / Math.max(settings.panelIntervalSec, 3)));
-      if (swapCountRef.current >= swapsBeforeSpread) {
-        triggerNewSpread(true);
-      } else {
-        triggerSingleSwap();
+
+      const activeKb = kenBurnsIndexRef.current;
+
+      // If a frame just completed its Ken Burns glide, always swap or retire it cleanly (zero snap-back)
+      if (activeKb !== null) {
+        lastBeatWasStillRef.current = false;
+        if (slots.length >= 3 && Math.random() < 0.22) {
+          const merged = triggerMergeFrame(activeKb);
+          if (!merged) triggerSingleSwap(true);
+        } else {
+          triggerSingleSwap(true);
+        }
+        setBeatCycle((c) => c + 1);
+        return;
       }
+
+      // Quiet beat (no active Ken Burns): vary organically between stillness, frame-crop split, merge, or swap
+      const effectiveMax = Math.min(Math.max(1, settings.maxPanels), Math.max(1, pool.length));
+      const roll = Math.random();
+
+      if (!lastBeatWasStillRef.current && roll < 0.22) {
+        // Hold completely still with no transitions until the next beat
+        lastBeatWasStillRef.current = true;
+        const nextKb = chooseNextKenBurnsIndex(
+          slots.length,
+          slots.map((_, i) => i),
+          true
+        );
+        kenBurnsIndexRef.current = nextKb;
+        setKenBurnsIndex(nextKb);
+        setBeatCycle((c) => c + 1);
+        return;
+      }
+
+      lastBeatWasStillRef.current = false;
+
+      if (slots.length < effectiveMax && pool.length > slots.length && roll < 0.55) {
+        const splitOk = triggerSplitFrame(true);
+        if (!splitOk) triggerSingleSwap(true);
+      } else if (slots.length >= 3 && roll < 0.72) {
+        const merged = triggerMergeFrame(null);
+        if (!merged) triggerSingleSwap(true);
+      } else {
+        triggerSingleSwap(true);
+      }
+      setBeatCycle((c) => c + 1);
     }, intervalMs);
 
     return () => window.clearInterval(id);
@@ -419,9 +748,14 @@ export const SlideshowCanvas: React.FC<SlideshowCanvasProps> = ({
     settings.transitionMode,
     settings.panelIntervalSec,
     settings.spreadIntervalSec,
+    settings.maxPanels,
     pool.length,
+    slots.length,
     triggerNewSpread,
     triggerSingleSwap,
+    triggerSplitFrame,
+    triggerMergeFrame,
+    chooseNextKenBurnsIndex,
   ]);
 
   // Handle remote commands broadcast from the management console via SSE
@@ -553,7 +887,35 @@ export const SlideshowCanvas: React.FC<SlideshowCanvasProps> = ({
           }}
         >
           <div key={spreadKey} className="relative w-full h-full">
-            {slots.map((slot) => (
+            {/* Retired panels fading out underneath while an adjacent panel smoothly expands over them */}
+            {exitingSlots.map(({ key, slot }) => (
+              <div
+                key={key}
+                className="absolute z-0 pointer-events-none"
+                style={{
+                  left: `${slot.cell.x * 100}%`,
+                  top: `${slot.cell.y * 100}%`,
+                  width: `${slot.cell.w * 100}%`,
+                  height: `${slot.cell.h * 100}%`,
+                  padding: `${settings.gutterPx / 2}px`,
+                  boxSizing: 'border-box',
+                }}
+              >
+                <div
+                  className="w-full h-full overflow-hidden bg-[#0e0e10]"
+                  style={{ borderRadius: `${settings.radiusPx}px` }}
+                >
+                  <img
+                    src={slot.photo.url}
+                    alt=""
+                    referrerPolicy="no-referrer"
+                    className="w-full h-full object-cover opacity-80"
+                  />
+                </div>
+              </div>
+            ))}
+
+            {slots.map((slot, idx) => (
               <MosaicPanel
                 key={slot.cell.id}
                 slot={slot}
@@ -561,7 +923,18 @@ export const SlideshowCanvas: React.FC<SlideshowCanvasProps> = ({
                 radiusPx={settings.radiusPx}
                 transitionStyle={settings.transitionStyle}
                 transitionDurationMs={settings.transitionDurationMs}
-                kenBurns={settings.kenBurns}
+                kenBurnsActive={
+                  settings.kenBurns &&
+                  settings.kenBurnsIntensity > 0 &&
+                  kenBurnsIndex !== null &&
+                  idx === kenBurnsIndex % Math.max(1, slots.length)
+                }
+                kenBurnsIntensity={settings.kenBurnsIntensity}
+                kenBurnsDurationSec={
+                  settings.transitionMode === 'spread'
+                    ? settings.spreadIntervalSec + 0.8
+                    : settings.panelIntervalSec + 0.8
+                }
                 paused={settings.paused}
               />
             ))}

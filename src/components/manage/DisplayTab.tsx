@@ -191,11 +191,11 @@ export const DisplayTab: React.FC<DisplayTabProps> = ({
               onChange={(e) => void onUpdateSettings({ kenBurns: e.target.checked })}
               className="h-4 w-4 accent-[#e5a93b]"
             />
-            <span>Subtle Ken Burns drift</span>
+            <span>Ken Burns motion (one frame at a time)</span>
           </label>
         </div>
 
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-8 pt-2">
+        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-8 pt-2">
           <SliderRow
             label="Panel Swap Interval"
             value={settings.panelIntervalSec}
@@ -222,6 +222,23 @@ export const DisplayTab: React.FC<DisplayTabProps> = ({
             step={100}
             onChange={(val) => void onUpdateSettings({ transitionDurationMs: val })}
           />
+          <div className={settings.kenBurns ? '' : 'opacity-45 transition-opacity'}>
+            <SliderRow
+              label="Ken Burns Intensity"
+              value={settings.kenBurnsIntensity}
+              unit="%"
+              min={0}
+              max={100}
+              step={5}
+              description="Animates one active frame at a time."
+              onChange={(val) =>
+                void onUpdateSettings({
+                  kenBurnsIntensity: val,
+                  kenBurns: val > 0 ? true : settings.kenBurns,
+                })
+              }
+            />
+          </div>
         </div>
       </section>
 

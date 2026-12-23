@@ -61,6 +61,7 @@ export interface DisplaySettings {
   transitionStyle: TransitionStyle;
   transitionDurationMs: number;
   kenBurns: boolean;
+  kenBurnsIntensity: number; // 0..100
   maxPanels: number;
   gutterPx: number;
   radiusPx: number;
@@ -141,6 +142,7 @@ export const DEFAULT_SETTINGS: DisplaySettings = {
   transitionStyle: 'slide_fade',
   transitionDurationMs: 1100,
   kenBurns: true,
+  kenBurnsIntensity: 45,
   maxPanels: 4,
   gutterPx: 8,
   radiusPx: 4,

@@ -577,6 +577,9 @@ function sanitizeSettingsPatch(patch: Record<string, unknown>, current: DisplayS
     next.transitionDurationMs = clampNum(patch.transitionDurationMs, 300, 2600, current.transitionDurationMs);
   }
   if (typeof patch.kenBurns === 'boolean') next.kenBurns = patch.kenBurns;
+  if (patch.kenBurnsIntensity !== undefined) {
+    next.kenBurnsIntensity = Math.round(clampNum(patch.kenBurnsIntensity, 0, 100, current.kenBurnsIntensity));
+  }
   if (patch.maxPanels !== undefined) {
     next.maxPanels = Math.round(clampNum(patch.maxPanels, 1, 5, current.maxPanels));
   }
