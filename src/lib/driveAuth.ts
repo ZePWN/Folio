@@ -1,17 +1,29 @@
 import { initializeApp, getApps } from 'firebase/app';
+import type { FirebaseOptions } from 'firebase/app';
 import {
   getAuth,
   GoogleAuthProvider,
   onAuthStateChanged,
   signInWithPopup,
 } from 'firebase/auth';
-import type { User } from 'firebase/auth';
-import firebaseConfig from '../../firebase-applet-config.json';
+import type { Auth, User } from 'firebase/auth';
 
 const SCOPES = ['https://www.googleapis.com/auth/drive.readonly'];
 
-const app = getApps().length > 0 ? getApps()[0] : initializeApp(firebaseConfig);
-const auth = getAuth(app);
+// Optional config load: succeeds cleanly in CI/Docker builds when firebase-applet-config.json is omitted
+const configModules = import.meta.glob<{ default: FirebaseOptions }>(
+  '../../firebase-applet-config.json',
+  { eager: true }
+);
+const firebaseConfig = Object.values(configModules)[0]?.default ?? null;
+
+let auth: Auth | null = null;
+if (firebaseConfig && firebaseConfig.apiKey) {
+  const app = getApps().length > 0 ? getApps()[0] : initializeApp(firebaseConfig);
+  auth = getAuth(app);
+}
+
+export const isDriveConfigured = Boolean(auth);
 
 const provider = new GoogleAuthProvider();
 for (const scope of SCOPES) {
@@ -38,6 +50,11 @@ export const initDriveAuth = (
   onAuthSuccess?: (user: User, token: string) => void,
   onAuthFailure?: () => void
 ) => {
+  if (!auth) {
+    cachedAccessToken = null;
+    onAuthFailure?.();
+    return () => {};
+  }
   return onAuthStateChanged(auth, (user: User | null) => {
     if (user) {
       if (cachedAccessToken) {
@@ -57,6 +74,9 @@ export const signInWithGoogleDrive = async (): Promise<{
   user: User;
   accessToken: string;
 }> => {
+  if (!auth) {
+    throw new Error('Google Drive sign-in is not configured on this host.');
+  }
   isSigningIn = true;
   try {
     const result = await signInWithPopup(auth, provider);
@@ -74,7 +94,9 @@ export const signInWithGoogleDrive = async (): Promise<{
 export const getDriveAccessToken = (): string | null => cachedAccessToken;
 
 export const signOutGoogleDrive = async (): Promise<void> => {
-  await auth.signOut();
+  if (auth) {
+    await auth.signOut();
+  }
   cachedAccessToken = null;
 };
 

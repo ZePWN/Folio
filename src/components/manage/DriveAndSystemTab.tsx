@@ -13,6 +13,7 @@ import { api } from '../../lib/api';
 import {
   downloadDriveImageAsFile,
   initDriveAuth,
+  isDriveConfigured,
   listDriveFolderContents,
   signInWithGoogleDrive,
   signOutGoogleDrive,
@@ -225,7 +226,16 @@ export const DriveAndSystemTab: React.FC<DriveAndSystemTabProps> = ({
           </div>
         )}
 
-        {authLoading ? (
+        {!isDriveConfigured ? (
+          <div className="rounded-xl border border-[#222226] bg-[#111113] p-6 space-y-1.5">
+            <h3 className="text-sm font-medium text-[#f4f4f5]">
+              Google Drive OAuth is not configured on this build
+            </h3>
+            <p className="text-xs text-[#a1a1aa] leading-relaxed max-w-xl">
+              Google Drive import is optional and requires a local Firebase/OAuth config file. You can continue uploading photos, videos, and ZIP archives directly in the Galleries tab.
+            </p>
+          </div>
+        ) : authLoading ? (
           <div className="rounded-xl border border-[#222226] bg-[#111113] p-8 text-sm text-[#71717a]">
             Checking Google Drive connection...
           </div>
