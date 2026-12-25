@@ -7,7 +7,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { ManagementConsole } from './components/ManagementConsole';
 import type { ManageTabId } from './components/ManagementConsole';
 import { SlideshowCanvas } from './components/SlideshowCanvas';
-import { api } from './lib/api';
+import { api, normalizeAppState, resolveAppUrl } from './lib/api';
 import { DEFAULT_SETTINGS } from './shared/types';
 import type { AppState, DisplaySettings, RemoteCommandType, WeatherData } from './shared/types';
 
@@ -81,12 +81,12 @@ export default function App() {
     const connect = () => {
       if (disposed) return;
       const role = managerOpen ? 'manager' : 'display';
-      source = new EventSource(`/api/events?role=${role}`);
+      source = new EventSource(resolveAppUrl(`/api/events?role=${role}`));
 
       source.addEventListener('init', (ev) => {
         try {
           const data = JSON.parse((ev as MessageEvent).data) as AppState;
-          setState(data);
+          setState(normalizeAppState(data));
           setLoaded(true);
           setLoadError(null);
         } catch {
@@ -113,7 +113,7 @@ export default function App() {
       source.addEventListener('library:updated', (ev) => {
         try {
           const data = JSON.parse((ev as MessageEvent).data) as AppState;
-          setState(data);
+          setState(normalizeAppState(data));
         } catch {
           // ignore
         }

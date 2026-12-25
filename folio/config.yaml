@@ -1,0 +1,24 @@
+name: "Folio Gallery"
+description: "Minimalist magazine-style digital art gallery and screensaver with dynamic aspect-ratio layouts, live remote management, weather, and EXIF overlays."
+version: "1.0.0"
+slug: "folio_gallery"
+url: "https://github.com/ZePWN/Folio"
+image: "ghcr.io/zepwn/folio"
+arch:
+  - amd64
+  - aarch64
+  - armv7
+init: false
+startup: application
+boot: auto
+ports:
+  3000/tcp: 3000
+ports_description:
+  3000/tcp: "Direct access for wall displays, casting, and remote management"
+webui: "http://[HOST]:[PORT:3000]"
+ingress: true
+ingress_port: 3000
+panel_icon: "mdi:image-multiple-outline"
+panel_title: "Folio"
+options: {}
+schema: {}

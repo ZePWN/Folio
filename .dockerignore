@@ -6,3 +6,7 @@ data
 *.log
 .DS_Store
 .aistudio
+.github
+folio
+repository.yaml
+README.md

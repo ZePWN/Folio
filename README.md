@@ -24,11 +24,21 @@ Folio arranges your photographs into balanced, magazine-style mosaic spreads aga
 
 ## Quick Start
 
-### Docker Compose (Recommended)
+### Home Assistant App (Add-on Store)
+
+This repository is structured as a Home Assistant Add-on repository (`repository.yaml` + `folio/config.yaml`) with built-in Ingress support and pre-built multi-architecture images (`amd64`, `aarch64`, `armv7`):
+
+1. Push to `main` (or trigger the **Build & Publish Folio Container** workflow in GitHub Actions) to publish `ghcr.io/zepwn/folio:1.0.0`.
+2. On GitHub, open **Packages → folio → Package settings** and make sure visibility is set to **Public** so Home Assistant can pull the image without credentials.
+3. In Home Assistant, go to **Settings → Apps** (or **Add-ons**) → **Install app** (Add-on Store) → menu (`⋮`) → **Repositories**.
+4. Add `https://github.com/ZePWN/Folio`, then install and start **Folio Gallery**.
+5. Click **Open Web UI** (or enable **Show in sidebar**) for Ingress management, or point wall displays to `http://<home-assistant-ip>:3000/?kiosk=1`.
+
+### Docker Compose
 
 ```bash
-git clone https://github.com/<your-username>/<your-repo>.git
-cd <your-repo>
+git clone https://github.com/ZePWN/Folio.git
+cd Folio
 docker compose up -d --build
 ```
 
@@ -43,17 +53,8 @@ All uploaded photos, galleries, schedules, and settings are persisted in the mou
 ```bash
 docker buildx build \
   --platform linux/amd64,linux/arm64,linux/arm/v7 \
-  -t your-registry/folio:latest --push .
+  -t ghcr.io/zepwn/folio:latest --push .
 ```
-
-### Home Assistant Add-on
-
-This repository includes Home Assistant Add-on manifests (`config.yaml`, `build.yaml`, `run.sh`, `DOCS.md`) with Ingress support:
-
-1. Copy this repository into your Home Assistant `/addons/folio_gallery` directory.
-2. Open **Settings → Add-ons → Add-on Store**, click the menu (`⋮`) → **Check for updates**.
-3. Select **Folio Gallery**, click **Install**, and start the add-on.
-4. Open the Web UI directly from Home Assistant or point your kiosk browser to port `3000`.
 
 ### Local Development
 

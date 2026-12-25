@@ -492,7 +492,7 @@ export const DriveAndSystemTab: React.FC<DriveAndSystemTabProps> = ({
               {BUILDX_SNIPPET}
             </pre>
             <p className="text-xs text-[#8e8e96] leading-relaxed">
-              Pure-JavaScript ZIP extraction, dimension parsing, and EXIF reading eliminate native C++ build steps on ARMv7/ARM64. Home Assistant Ingress manifests are included in <code className="font-[var(--font-mono)] text-[#d4d4d8]">config.yaml</code>.
+              Pure-JavaScript ZIP extraction, dimension parsing, and EXIF reading eliminate native C++ build steps on ARMv7/ARM64. Home Assistant App Store manifests are included in <code className="font-[var(--font-mono)] text-[#d4d4d8]">repository.yaml</code> and <code className="font-[var(--font-mono)] text-[#d4d4d8]">folio/config.yaml</code>.
             </p>
           </div>
         </div>

@@ -9,8 +9,25 @@ import type {
   WeatherData,
 } from '../shared/types';
 
+export function resolveAppUrl(url: string): string {
+  if (!url) return url;
+  if (/^(?:https?:|data:|blob:|\/\/)/i.test(url)) return url;
+  if (url.startsWith('./') || url.startsWith('../')) return url;
+  return `./${url.replace(/^\/+/, '')}`;
+}
+
+export function normalizeAppState(state: AppState): AppState {
+  return {
+    ...state,
+    photos: state.photos.map((photo) => ({
+      ...photo,
+      url: resolveAppUrl(photo.url),
+    })),
+  };
+}
+
 async function jsonRequest<T>(url: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(url, {
+  const res = await fetch(resolveAppUrl(url), {
     ...init,
     headers: {
       ...(init?.body instanceof FormData ? {} : { 'Content-Type': 'application/json' }),
@@ -31,7 +48,7 @@ async function jsonRequest<T>(url: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
-  getState: () => jsonRequest<AppState>('/api/state'),
+  getState: async () => normalizeAppState(await jsonRequest<AppState>('/api/state')),
 
   updateSettings: (patch: Partial<DisplaySettings>) =>
     jsonRequest<{ settings: DisplaySettings; version: number }>('/api/settings', {
