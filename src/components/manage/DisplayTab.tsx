@@ -1,6 +1,12 @@
 import React from 'react';
 import { Monitor, Pause, Play, RefreshCw, Shuffle, SkipForward } from 'lucide-react';
-import type { DisplaySettings, RemoteCommandType, TransitionMode, TransitionStyle } from '../../shared/types';
+import type {
+  AspectRatioMode,
+  DisplaySettings,
+  RemoteCommandType,
+  TransitionMode,
+  TransitionStyle,
+} from '../../shared/types';
 
 interface DisplayTabProps {
   settings: DisplaySettings;
@@ -69,6 +75,24 @@ export const DisplayTab: React.FC<DisplayTabProps> = ({
     { id: 'slide_fade', label: 'Slide & Fade' },
     { id: 'crossfade', label: 'Pure Crossfade' },
     { id: 'drift', label: 'Soft Drift' },
+  ];
+
+  const aspectModes: Array<{ id: AspectRatioMode; label: string; desc: string }> = [
+    {
+      id: 'relaxed',
+      label: 'Relaxed',
+      desc: 'Gentle orientation nudge with maximum shuffle variety.',
+    },
+    {
+      id: 'balanced',
+      label: 'Balanced',
+      desc: 'Square frames accept any photo; avoids harsh cross-orientation crops.',
+    },
+    {
+      id: 'strict',
+      label: 'Strict',
+      desc: 'Tight crop limits on portrait and landscape frames.',
+    },
   ];
 
   return (
@@ -281,6 +305,54 @@ export const DisplayTab: React.FC<DisplayTabProps> = ({
             onChange={(val) => void onUpdateSettings({ radiusPx: val })}
             description="0px for crisp gallery edges."
           />
+        </div>
+
+        {/* Aspect Ratio Matching */}
+        <div className="space-y-4 pt-6 border-t border-[#1e1e22]">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h3 className="text-sm font-medium text-[#f4f4f5]">Aspect Ratio Matching</h3>
+              <p className="text-xs text-[#71717a] mt-0.5">
+                Pairs photos and adapts frame shapes to keep intended compositions intact. Near-square frames accept any orientation.
+              </p>
+            </div>
+            <label className="inline-flex items-center gap-2.5 text-sm text-[#e4e4e7] cursor-pointer shrink-0">
+              <input
+                type="checkbox"
+                checked={settings.aspectRatioMatch ?? true}
+                onChange={(e) => void onUpdateSettings({ aspectRatioMatch: e.target.checked })}
+                className="h-4 w-4 accent-[#e5a93b]"
+              />
+              <span>Match photo orientation</span>
+            </label>
+          </div>
+
+          <div
+            className={`grid grid-cols-1 md:grid-cols-3 gap-4 transition-opacity ${
+              (settings.aspectRatioMatch ?? true) ? '' : 'opacity-45 pointer-events-none'
+            }`}
+          >
+            {aspectModes.map((m) => {
+              const active = (settings.aspectRatioMode ?? 'balanced') === m.id;
+              return (
+                <button
+                  key={m.id}
+                  type="button"
+                  onClick={() => void onUpdateSettings({ aspectRatioMode: m.id })}
+                  className={`text-left p-4 rounded-xl border transition-colors cursor-pointer ${
+                    active
+                      ? 'bg-[#e5a93b]/10 border-[#e5a93b]/70'
+                      : 'bg-[#111113] border-[#222226] hover:border-[#34343a]'
+                  }`}
+                >
+                  <span className={`text-sm font-medium ${active ? 'text-[#e5a93b]' : 'text-[#f4f4f5]'}`}>
+                    {m.label}
+                  </span>
+                  <p className="mt-1 text-xs text-[#a1a1aa]">{m.desc}</p>
+                </button>
+              );
+            })}
+          </div>
         </div>
       </section>
     </div>

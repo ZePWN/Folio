@@ -1,4 +1,4 @@
-import type { PhotoItem } from '../shared/types';
+import type { AspectRatioMode, PhotoItem } from '../shared/types';
 
 export interface CellRect {
   id: string;
@@ -15,6 +15,57 @@ export interface MagazineTemplate {
   minPanels: number;
   preferredOrientations: Array<'landscape' | 'portrait' | 'any'>;
   cells: CellRect[];
+}
+
+export interface AspectMatchOptions {
+  enabled: boolean;
+  mode: AspectRatioMode;
+}
+
+export const DEFAULT_ASPECT_MATCH_OPTIONS: AspectMatchOptions = {
+  enabled: true,
+  mode: 'balanced',
+};
+
+type OrientationZone = 'portrait' | 'square' | 'landscape';
+
+const SQUARE_MIN_RATIO = 0.82;
+const SQUARE_MAX_RATIO = 1.22;
+
+interface AspectModeConfig {
+  crossPenalty: number;
+  maxLogMismatch: number;
+  jitter: number;
+  templateTolerance: number;
+}
+
+function getAspectModeConfig(options: AspectMatchOptions): AspectModeConfig {
+  if (!options.enabled) {
+    return { crossPenalty: 0, maxLogMismatch: Infinity, jitter: 0.9, templateTolerance: Infinity };
+  }
+  if (options.mode === 'relaxed') {
+    return { crossPenalty: 0.35, maxLogMismatch: Infinity, jitter: 0.28, templateTolerance: 0.32 };
+  }
+  if (options.mode === 'strict') {
+    return { crossPenalty: 2.8, maxLogMismatch: 0.28, jitter: 0.08, templateTolerance: 0.14 };
+  }
+  // Balanced (default)
+  return { crossPenalty: 1.15, maxLogMismatch: 0.42, jitter: 0.18, templateTolerance: 0.22 };
+}
+
+export function getOrientationZone(ratio: number): OrientationZone {
+  const safe = Math.max(ratio, 0.1);
+  if (safe < SQUARE_MIN_RATIO) return 'portrait';
+  if (safe <= SQUARE_MAX_RATIO) return 'square';
+  return 'landscape';
+}
+
+export function isCrossOrientation(photoRatio: number, frameRatio: number): boolean {
+  const frameZone = getOrientationZone(frameRatio);
+  if (frameZone === 'square') return false;
+  const photoZone = getOrientationZone(photoRatio);
+  if (photoZone === 'square') return false;
+  return photoZone !== frameZone;
 }
 
 // Curated editorial magazine spreads for balanced dynamic composition
@@ -179,12 +230,80 @@ export function aspectMismatch(photoRatio: number, targetRatio: number): number 
   return Math.abs(Math.log(p / t));
 }
 
+function photoFrameScore(
+  photoRatio: number,
+  frameRatio: number,
+  options: AspectMatchOptions
+): number {
+  const cfg = getAspectModeConfig(options);
+  const mismatch = aspectMismatch(photoRatio, frameRatio);
+  const cross = isCrossOrientation(photoRatio, frameRatio) ? cfg.crossPenalty : 0;
+  return mismatch + cross;
+}
+
+function isAcceptableFit(
+  photoRatio: number,
+  frameRatio: number,
+  options: AspectMatchOptions
+): boolean {
+  const cfg = getAspectModeConfig(options);
+  if (!options.enabled || !Number.isFinite(cfg.maxLogMismatch)) return true;
+  // Near-square frames accept any orientation freely
+  if (getOrientationZone(frameRatio) === 'square') return true;
+  if (isCrossOrientation(photoRatio, frameRatio)) return false;
+  return aspectMismatch(photoRatio, frameRatio) <= cfg.maxLogMismatch;
+}
+
+function scoreTemplateFit(
+  template: MagazineTemplate,
+  pool: PhotoItem[],
+  viewportW: number,
+  viewportH: number,
+  options: AspectMatchOptions
+): number {
+  if (pool.length === 0) return 0;
+  const used = new Set<string>();
+  let total = 0;
+
+  for (const cell of template.cells) {
+    const targetRatio = cellAspectRatio(cell, viewportW, viewportH);
+    let bestScore = Infinity;
+    let bestId: string | null = null;
+
+    for (const photo of pool) {
+      if (used.has(photo.id)) continue;
+      const score = photoFrameScore(photo.aspectRatio || 1.5, targetRatio, options);
+      if (score < bestScore) {
+        bestScore = score;
+        bestId = photo.id;
+      }
+    }
+
+    if (bestId === null) {
+      for (const photo of pool) {
+        const score = photoFrameScore(photo.aspectRatio || 1.5, targetRatio, options);
+        if (score < bestScore) {
+          bestScore = score;
+        }
+      }
+    } else {
+      used.add(bestId);
+    }
+
+    total += Number.isFinite(bestScore) ? bestScore : 0;
+  }
+
+  return total / Math.max(template.cells.length, 1);
+}
+
 export function pickTemplate(
   photoCount: number,
   maxPanels: number,
   viewportW: number,
   viewportH: number,
-  previousTemplateId?: string
+  previousTemplateId?: string,
+  pool?: PhotoItem[],
+  aspectOptions: AspectMatchOptions = DEFAULT_ASPECT_MATCH_OPTIONS
 ): MagazineTemplate {
   const effectiveMax = Math.min(Math.max(1, maxPanels), Math.max(1, photoCount));
   const orientation = viewportW >= viewportH ? 'landscape' : 'portrait';
@@ -201,9 +320,25 @@ export function pickTemplate(
   if (oriented.length > 0) candidates = oriented;
 
   const nonRepeating = candidates.filter((t) => t.id !== previousTemplateId);
-  const pool = nonRepeating.length > 0 ? nonRepeating : candidates;
+  const basePool = nonRepeating.length > 0 ? nonRepeating : candidates;
 
-  return pool[Math.floor(Math.random() * pool.length)] || CLEAN_TEMPLATES[0];
+  if (!aspectOptions.enabled || !pool || pool.length === 0) {
+    return basePool[Math.floor(Math.random() * basePool.length)] || CLEAN_TEMPLATES[0];
+  }
+
+  const cfg = getAspectModeConfig(aspectOptions);
+  const scored = basePool
+    .map((tpl) => ({
+      tpl,
+      score: scoreTemplateFit(tpl, pool, viewportW, viewportH, aspectOptions),
+    }))
+    .sort((a, b) => a.score - b.score);
+
+  const bestScore = scored[0].score;
+  const wellMatched = scored.filter((item) => item.score <= bestScore + cfg.templateTolerance);
+  const pickFrom = wellMatched.length > 0 ? wellMatched : scored;
+
+  return pickFrom[Math.floor(Math.random() * pickFrom.length)].tpl || CLEAN_TEMPLATES[0];
 }
 
 export interface SpreadSlot {
@@ -214,28 +349,78 @@ export interface SpreadSlot {
   enterOnMount?: boolean;
 }
 
+function pickLowestScored(
+  candidates: PhotoItem[],
+  cellRatio: number,
+  options: AspectMatchOptions,
+  jitter: number
+): PhotoItem {
+  const scored = candidates
+    .map((photo) => ({
+      photo,
+      score: photoFrameScore(photo.aspectRatio || 1.5, cellRatio, options) + Math.random() * jitter,
+    }))
+    .sort((a, b) => a.score - b.score);
+  return scored[0].photo;
+}
+
 export function pickBestPhotoForCell(
   cellRatio: number,
   pool: PhotoItem[],
   excludeIds: Set<string>,
-  recentIds: Set<string> = new Set()
+  recentIds: Set<string> = new Set(),
+  aspectOptions: AspectMatchOptions = DEFAULT_ASPECT_MATCH_OPTIONS
 ): PhotoItem {
   const available = pool.filter((p) => !excludeIds.has(p.id));
   const source = available.length > 0 ? available : pool;
-
-  // Prefer not recently shown photos first
   const fresh = source.filter((p) => !recentIds.has(p.id));
-  const candidatePool = fresh.length > 0 ? fresh : source;
 
-  // Score by aspect fit + small random jitter so repeated layouts stay alive and varied
-  const scored = candidatePool
-    .map((photo) => ({
-      photo,
-      score: aspectMismatch(photo.aspectRatio || 1.5, cellRatio) + Math.random() * 0.22,
-    }))
-    .sort((a, b) => a.score - b.score);
+  // Matching disabled: pure shuffle variety from unshown photos first
+  if (!aspectOptions.enabled) {
+    const target = fresh.length > 0 ? fresh : source;
+    return target[Math.floor(Math.random() * target.length)];
+  }
 
-  return scored[0].photo;
+  const cfg = getAspectModeConfig(aspectOptions);
+
+  // Relaxed mode: always prioritize unshown photos with gentle orientation weighting
+  if (!Number.isFinite(cfg.maxLogMismatch)) {
+    const target = fresh.length > 0 ? fresh : source;
+    return pickLowestScored(target, cellRatio, aspectOptions, cfg.jitter);
+  }
+
+  // Balanced & Strict modes: two-stage fresh -> recent fallback to avoid bad crops
+  const acceptableFresh = fresh.filter((p) =>
+    isAcceptableFit(p.aspectRatio || 1.5, cellRatio, aspectOptions)
+  );
+  if (acceptableFresh.length > 0) {
+    return pickLowestScored(acceptableFresh, cellRatio, aspectOptions, cfg.jitter);
+  }
+
+  // Allow recently shown photos (still not currently on screen) if they fit much better
+  const acceptableAny = source.filter((p) =>
+    isAcceptableFit(p.aspectRatio || 1.5, cellRatio, aspectOptions)
+  );
+  if (acceptableAny.length > 0) {
+    return pickLowestScored(acceptableAny, cellRatio, aspectOptions, cfg.jitter);
+  }
+
+  // Next fallback: avoid cross-orientation even if ratio exceeds threshold
+  const sameOrientFresh = fresh.filter(
+    (p) => !isCrossOrientation(p.aspectRatio || 1.5, cellRatio)
+  );
+  if (sameOrientFresh.length > 0) {
+    return pickLowestScored(sameOrientFresh, cellRatio, aspectOptions, cfg.jitter);
+  }
+  const sameOrientAny = source.filter(
+    (p) => !isCrossOrientation(p.aspectRatio || 1.5, cellRatio)
+  );
+  if (sameOrientAny.length > 0) {
+    return pickLowestScored(sameOrientAny, cellRatio, aspectOptions, cfg.jitter);
+  }
+
+  // Final fallback for uniform opposite-orientation libraries: closest ratio available
+  return pickLowestScored(fresh.length > 0 ? fresh : source, cellRatio, aspectOptions, cfg.jitter);
 }
 
 const DIRECTIONS: Array<'left' | 'right' | 'up' | 'down'> = ['left', 'right', 'up', 'down'];
@@ -246,12 +431,19 @@ export function buildMagazineSpread(
   viewportW: number,
   viewportH: number,
   recentPhotoIds: Set<string>,
-  baseRevision: number
+  baseRevision: number,
+  aspectOptions: AspectMatchOptions = DEFAULT_ASPECT_MATCH_OPTIONS
 ): SpreadSlot[] {
   const usedInSpread = new Set<string>();
   return template.cells.map((cell, idx) => {
     const targetRatio = cellAspectRatio(cell, viewportW, viewportH);
-    const photo = pickBestPhotoForCell(targetRatio, pool, usedInSpread, recentPhotoIds);
+    const photo = pickBestPhotoForCell(
+      targetRatio,
+      pool,
+      usedInSpread,
+      recentPhotoIds,
+      aspectOptions
+    );
     usedInSpread.add(photo.id);
     return {
       cell,
@@ -285,7 +477,8 @@ export function splitSlotToIntroducePanel(
   recentPhotoIds: Set<string>,
   newCellId: string,
   newRevision: number,
-  avoidIndex: number | null = null
+  avoidIndex: number | null = null,
+  aspectOptions: AspectMatchOptions = DEFAULT_ASPECT_MATCH_OPTIONS
 ): SplitResult | null {
   if (slots.length === 0 || pool.length <= slots.length) return null;
 
@@ -305,73 +498,136 @@ export function splitSlotToIntroducePanel(
   const preferred = eligible.filter((item) => item.idx !== avoidIndex);
   const candidates = preferred.length > 0 ? preferred : eligible;
 
-  // Pick among the larger frames so splits look balanced and editorial
-  candidates.sort((a, b) => b.area - a.area);
-  const topPool = candidates.slice(0, Math.min(2, candidates.length));
-  const chosen = topPool[Math.floor(Math.random() * topPool.length)];
-
-  let splitVertical: boolean;
-  if (chosen.canSplitV && chosen.canSplitH) {
-    if (chosen.pxW > chosen.pxH * 1.12) splitVertical = true;
-    else if (chosen.pxH > chosen.pxW * 1.12) splitVertical = false;
-    else splitVertical = Math.random() < 0.5;
-  } else {
-    splitVertical = chosen.canSplitV;
-  }
-
-  const ratios = [0.46, 0.5, 0.54, 0.58];
-  const f = ratios[Math.floor(Math.random() * ratios.length)];
-  const keepFirst = Math.random() < 0.5;
-  const c = chosen.slot.cell;
-
-  let croppedCell: CellRect;
-  let newCell: CellRect;
-  let enterDirection: 'left' | 'right' | 'up' | 'down';
-
-  if (splitVertical) {
-    const leftRect = { x: c.x, y: c.y, w: c.w * f, h: c.h };
-    const rightRect = { x: c.x + c.w * f, y: c.y, w: c.w * (1 - f), h: c.h };
-    if (keepFirst) {
-      croppedCell = { ...leftRect, id: c.id };
-      newCell = { ...rightRect, id: newCellId };
-      enterDirection = 'left'; // Slides in from the right edge
-    } else {
-      croppedCell = { ...rightRect, id: c.id };
-      newCell = { ...leftRect, id: newCellId };
-      enterDirection = 'right'; // Slides in from the left edge
-    }
-  } else {
-    const topRect = { x: c.x, y: c.y, w: c.w, h: c.h * f };
-    const bottomRect = { x: c.x, y: c.y + c.h * f, w: c.w, h: c.h * (1 - f) };
-    if (keepFirst) {
-      croppedCell = { ...topRect, id: c.id };
-      newCell = { ...bottomRect, id: newCellId };
-      enterDirection = 'up'; // Slides in from the bottom edge
-    } else {
-      croppedCell = { ...bottomRect, id: c.id };
-      newCell = { ...topRect, id: newCellId };
-      enterDirection = 'down'; // Slides in from the top edge
-    }
-  }
-
   const excludeIds = new Set(slots.map((s) => s.photo.id));
-  const newRatio = cellAspectRatio(newCell, viewportW, viewportH);
-  const newPhoto = pickBestPhotoForCell(newRatio, pool, excludeIds, recentPhotoIds);
+  const waitingPhotos = pool.filter((p) => !excludeIds.has(p.id));
+  const ratios = [0.46, 0.5, 0.54, 0.58];
+
+  interface SplitPlan {
+    chosen: (typeof candidates)[number];
+    splitVertical: boolean;
+    croppedCell: CellRect;
+    newCell: CellRect;
+    enterDirection: 'left' | 'right' | 'up' | 'down';
+    score: number;
+  }
+
+  const buildPlan = (
+    item: (typeof candidates)[number],
+    splitVertical: boolean,
+    f: number,
+    keepFirst: boolean
+  ): SplitPlan => {
+    const c = item.slot.cell;
+    let croppedCell: CellRect;
+    let newCell: CellRect;
+    let enterDirection: 'left' | 'right' | 'up' | 'down';
+
+    if (splitVertical) {
+      const leftRect = { x: c.x, y: c.y, w: c.w * f, h: c.h };
+      const rightRect = { x: c.x + c.w * f, y: c.y, w: c.w * (1 - f), h: c.h };
+      if (keepFirst) {
+        croppedCell = { ...leftRect, id: c.id };
+        newCell = { ...rightRect, id: newCellId };
+        enterDirection = 'left'; // Slides in from the right edge
+      } else {
+        croppedCell = { ...rightRect, id: c.id };
+        newCell = { ...leftRect, id: newCellId };
+        enterDirection = 'right'; // Slides in from the left edge
+      }
+    } else {
+      const topRect = { x: c.x, y: c.y, w: c.w, h: c.h * f };
+      const bottomRect = { x: c.x, y: c.y + c.h * f, w: c.w, h: c.h * (1 - f) };
+      if (keepFirst) {
+        croppedCell = { ...topRect, id: c.id };
+        newCell = { ...bottomRect, id: newCellId };
+        enterDirection = 'up'; // Slides in from the bottom edge
+      } else {
+        croppedCell = { ...bottomRect, id: c.id };
+        newCell = { ...topRect, id: newCellId };
+        enterDirection = 'down'; // Slides in from the top edge
+      }
+    }
+
+    let score = 0;
+    if (aspectOptions.enabled) {
+      const croppedRatio = cellAspectRatio(croppedCell, viewportW, viewportH);
+      const existingPhotoRatio = item.slot.photo.aspectRatio || 1.5;
+      const keepFit = photoFrameScore(existingPhotoRatio, croppedRatio, aspectOptions);
+
+      const newRatio = cellAspectRatio(newCell, viewportW, viewportH);
+      let bestNewFit = Infinity;
+      const checkPool = waitingPhotos.length > 0 ? waitingPhotos : pool;
+      for (const p of checkPool) {
+        const s = photoFrameScore(p.aspectRatio || 1.5, newRatio, aspectOptions);
+        if (s < bestNewFit) bestNewFit = s;
+      }
+
+      // Slightly favor larger frames while protecting both existing and incoming compositions
+      const areaBonus = (1 - item.area) * 0.2;
+      score = keepFit * 1.15 + (Number.isFinite(bestNewFit) ? bestNewFit : 0) + areaBonus;
+    } else {
+      score = -item.area + Math.random() * 0.2;
+    }
+
+    return { chosen: item, splitVertical, croppedCell, newCell, enterDirection, score };
+  };
+
+  let selectedPlan: SplitPlan;
+  if (aspectOptions.enabled) {
+    const plans: SplitPlan[] = [];
+    for (const item of candidates) {
+      const f = ratios[Math.floor(Math.random() * ratios.length)];
+      const keepFirst = Math.random() < 0.5;
+      if (item.canSplitV) plans.push(buildPlan(item, true, f, keepFirst));
+      if (item.canSplitH) plans.push(buildPlan(item, false, f, keepFirst));
+    }
+    plans.sort((a, b) => a.score - b.score);
+    const bestScore = plans[0].score;
+    const cfg = getAspectModeConfig(aspectOptions);
+    const closePlans = plans.filter((p) => p.score <= bestScore + cfg.templateTolerance);
+    selectedPlan = closePlans[Math.floor(Math.random() * closePlans.length)] || plans[0];
+  } else {
+    candidates.sort((a, b) => b.area - a.area);
+    const topPool = candidates.slice(0, Math.min(2, candidates.length));
+    const chosen = topPool[Math.floor(Math.random() * topPool.length)];
+    let splitVertical: boolean;
+    if (chosen.canSplitV && chosen.canSplitH) {
+      if (chosen.pxW > chosen.pxH * 1.12) splitVertical = true;
+      else if (chosen.pxH > chosen.pxW * 1.12) splitVertical = false;
+      else splitVertical = Math.random() < 0.5;
+    } else {
+      splitVertical = chosen.canSplitV;
+    }
+    const f = ratios[Math.floor(Math.random() * ratios.length)];
+    const keepFirst = Math.random() < 0.5;
+    selectedPlan = buildPlan(chosen, splitVertical, f, keepFirst);
+  }
+
+  const newRatio = cellAspectRatio(selectedPlan.newCell, viewportW, viewportH);
+  const newPhoto = pickBestPhotoForCell(
+    newRatio,
+    pool,
+    excludeIds,
+    recentPhotoIds,
+    aspectOptions
+  );
 
   const nextSlots: SpreadSlot[] = slots.map((s, idx) =>
-    idx === chosen.idx ? { ...s, cell: croppedCell, enterOnMount: false } : s
+    idx === selectedPlan.chosen.idx
+      ? { ...s, cell: selectedPlan.croppedCell, enterOnMount: false }
+      : s
   );
   nextSlots.push({
-    cell: newCell,
+    cell: selectedPlan.newCell,
     photo: newPhoto,
     revision: newRevision,
-    direction: enterDirection,
+    direction: selectedPlan.enterDirection,
     enterOnMount: true,
   });
 
   return {
     nextSlots,
-    croppedIndex: chosen.idx,
+    croppedIndex: selectedPlan.chosen.idx,
     insertedIndex: nextSlots.length - 1,
     newPhotoId: newPhoto.id,
   };

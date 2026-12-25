@@ -388,6 +388,29 @@ export const OverlaysTab: React.FC<OverlaysTabProps> = ({
         </div>
       </section>
 
+      {/* Corner Settings Icon */}
+      <section className="space-y-2 pt-8 border-t border-[#222226]">
+        <div className="flex items-start justify-between gap-4">
+          <div>
+            <h2 className="font-[var(--font-display)] text-lg font-medium text-[#f4f4f5]">
+              Corner Settings Icon
+            </h2>
+            <p className="text-sm text-[#a1a1aa] mt-0.5">
+              Show the subtle top-right manage button while the control bar is hidden. Tapping the screen, pressing M/S, or visiting /#/manage still works when hidden.
+            </p>
+          </div>
+          <label className="inline-flex items-center gap-2 text-sm text-[#f4f4f5] cursor-pointer shrink-0">
+            <input
+              type="checkbox"
+              checked={settings.showCornerSettings ?? true}
+              onChange={(e) => void onUpdateSettings({ showCornerSettings: e.target.checked })}
+              className="h-4 w-4 accent-[#e5a93b]"
+            />
+            <span>{(settings.showCornerSettings ?? true) ? 'Visible' : 'Hidden'}</span>
+          </label>
+        </div>
+      </section>
+
       {/* Display Care: Nighttime Dimming & Burn-In Shift */}
       <section className="space-y-5 pt-8 border-t border-[#222226]">
         <div>

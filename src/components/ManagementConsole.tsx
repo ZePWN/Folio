@@ -4,10 +4,9 @@ import type { AppState, DisplaySettings, RemoteCommandType, WeatherData } from '
 import { DisplayTab } from './manage/DisplayTab';
 import { DriveAndSystemTab } from './manage/DriveAndSystemTab';
 import { GalleriesTab } from './manage/GalleriesTab';
-import { LibraryTab } from './manage/LibraryTab';
 import { OverlaysTab } from './manage/OverlaysTab';
 
-export type ManageTabId = 'library' | 'galleries' | 'display' | 'overlays' | 'drive';
+export type ManageTabId = 'galleries' | 'display' | 'overlays' | 'drive';
 
 interface ManagementConsoleProps {
   open: boolean;
@@ -23,7 +22,6 @@ interface ManagementConsoleProps {
 }
 
 const TABS: Array<{ id: ManageTabId; label: string }> = [
-  { id: 'library', label: 'Library' },
   { id: 'galleries', label: 'Galleries' },
   { id: 'display', label: 'Display' },
   { id: 'overlays', label: 'Overlays' },
@@ -118,14 +116,6 @@ export const ManagementConsole: React.FC<ManagementConsoleProps> = ({
 
       <main className="flex-1 overflow-y-auto folio-scroll">
         <div className="max-w-[1280px] mx-auto px-5 sm:px-8 py-8 sm:py-10 pb-20">
-          {activeTab === 'library' && (
-            <LibraryTab
-              photos={state.photos}
-              galleries={state.galleries}
-              onRefresh={onRefresh}
-              onToast={onToast}
-            />
-          )}
           {activeTab === 'galleries' && (
             <GalleriesTab
               photos={state.photos}

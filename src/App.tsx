@@ -13,13 +13,19 @@ import type { AppState, DisplaySettings, RemoteCommandType, WeatherData } from '
 
 function readTabFromHash(): { open: boolean; tab: ManageTabId } {
   const hash = window.location.hash.replace(/^#\/?/, '').toLowerCase();
-  if (!hash.startsWith('manage')) return { open: false, tab: 'library' };
+  if (!hash.startsWith('manage')) return { open: false, tab: 'galleries' };
   const [, sub] = hash.split('/');
-  const allowed: ManageTabId[] = ['library', 'galleries', 'display', 'overlays', 'drive'];
+  const allowed: ManageTabId[] = ['galleries', 'display', 'overlays', 'drive'];
   if (sub && allowed.includes(sub as ManageTabId)) {
     return { open: true, tab: sub as ManageTabId };
   }
-  return { open: true, tab: 'library' };
+  return { open: true, tab: 'galleries' };
+}
+
+function readKioskFromSearch(): boolean {
+  const params = new URLSearchParams(window.location.search);
+  const val = params.get('kiosk')?.toLowerCase();
+  return val === '1' || val === 'true';
 }
 
 export default function App() {
@@ -36,6 +42,7 @@ export default function App() {
   const [weather, setWeather] = useState<WeatherData | null>(null);
   const [managerOpen, setManagerOpen] = useState<boolean>(() => readTabFromHash().open);
   const [activeTab, setActiveTab] = useState<ManageTabId>(() => readTabFromHash().tab);
+  const [kioskMode] = useState<boolean>(() => readKioskFromSearch());
   const [lastCommand, setLastCommand] = useState<{ command: RemoteCommandType; at: number } | null>(
     null
   );
@@ -194,8 +201,8 @@ export default function App() {
   }, []);
 
   const openManager = useCallback((tab?: string) => {
-    const allowed: ManageTabId[] = ['library', 'galleries', 'display', 'overlays', 'drive'];
-    const nextTab = tab && allowed.includes(tab as ManageTabId) ? (tab as ManageTabId) : 'library';
+    const allowed: ManageTabId[] = ['galleries', 'display', 'overlays', 'drive'];
+    const nextTab = tab && allowed.includes(tab as ManageTabId) ? (tab as ManageTabId) : 'galleries';
     setActiveTab(nextTab);
     setManagerOpen(true);
     window.location.hash = `#/manage/${nextTab}`;
@@ -294,6 +301,7 @@ export default function App() {
         onTogglePause={handleTogglePause}
         onSelectGallery={handleSelectGallery}
         lastCommand={lastCommand}
+        kioskMode={kioskMode}
       />
 
       <ManagementConsole

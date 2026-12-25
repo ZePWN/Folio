@@ -47,6 +47,7 @@ export interface ScheduleRule {
 export type PlaybackMode = 'shuffle_all' | 'gallery' | 'schedule';
 export type TransitionMode = 'single' | 'spread' | 'mixed';
 export type TransitionStyle = 'slide_fade' | 'crossfade' | 'drift';
+export type AspectRatioMode = 'relaxed' | 'balanced' | 'strict';
 export type OverlayCorner = 'bottom-left' | 'bottom-right' | 'top-left' | 'top-right';
 export type MetadataField = 'title' | 'gallery' | 'camera' | 'exposure' | 'date';
 
@@ -65,6 +66,8 @@ export interface DisplaySettings {
   maxPanels: number;
   gutterPx: number;
   radiusPx: number;
+  aspectRatioMatch: boolean;
+  aspectRatioMode: AspectRatioMode;
 
   // Clock & date overlay
   showClock: boolean;
@@ -84,6 +87,7 @@ export interface DisplaySettings {
   showMetadata: boolean;
   metadataPosition: OverlayCorner;
   metadataFields: MetadataField[];
+  showCornerSettings: boolean;
 
   // Display care
   nightDimEnabled: boolean;
@@ -146,6 +150,8 @@ export const DEFAULT_SETTINGS: DisplaySettings = {
   maxPanels: 4,
   gutterPx: 8,
   radiusPx: 4,
+  aspectRatioMatch: true,
+  aspectRatioMode: 'balanced',
 
   showClock: true,
   clock24h: true,
@@ -162,6 +168,7 @@ export const DEFAULT_SETTINGS: DisplaySettings = {
   showMetadata: true,
   metadataPosition: 'top-left',
   metadataFields: ['title', 'gallery', 'exposure'],
+  showCornerSettings: true,
 
   nightDimEnabled: false,
   nightDimStart: '22:30',

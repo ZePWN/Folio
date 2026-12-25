@@ -19,7 +19,7 @@ import {
   pickTemplate,
   splitSlotToIntroducePanel,
 } from '../lib/layoutEngine';
-import type { SpreadSlot } from '../lib/layoutEngine';
+import type { AspectMatchOptions, SpreadSlot } from '../lib/layoutEngine';
 import { isNightDimActive, resolvePlayablePhotos } from '../shared/types';
 import type {
   AppState,
@@ -38,6 +38,7 @@ interface SlideshowCanvasProps {
   onTogglePause: () => void;
   onSelectGallery: (galleryId: string | null) => void;
   lastCommand: { command: RemoteCommandType; at: number } | null;
+  kioskMode?: boolean;
 }
 
 interface KenBurnsSpec {
@@ -304,6 +305,7 @@ export const SlideshowCanvas: React.FC<SlideshowCanvasProps> = ({
   onTogglePause,
   onSelectGallery,
   lastCommand,
+  kioskMode = false,
 }) => {
   const { settings, galleries, photos } = state;
   const [now, setNow] = useState(() => new Date());
@@ -409,6 +411,14 @@ export const SlideshowCanvas: React.FC<SlideshowCanvasProps> = ({
     [settings.kenBurns, settings.kenBurnsIntensity]
   );
 
+  const aspectOptions = useMemo<AspectMatchOptions>(
+    () => ({
+      enabled: settings.aspectRatioMatch ?? true,
+      mode: settings.aspectRatioMode ?? 'balanced',
+    }),
+    [settings.aspectRatioMatch, settings.aspectRatioMode]
+  );
+
   const triggerNewSpread = useCallback(
     (animateFade = true) => {
       if (pool.length === 0) {
@@ -420,7 +430,9 @@ export const SlideshowCanvas: React.FC<SlideshowCanvasProps> = ({
         settings.maxPanels,
         viewport.w,
         viewport.h,
-        templateIdRef.current
+        templateIdRef.current,
+        pool,
+        aspectOptions
       );
       templateIdRef.current = nextTpl.id;
       revisionRef.current += 10;
@@ -431,7 +443,8 @@ export const SlideshowCanvas: React.FC<SlideshowCanvasProps> = ({
         viewport.w,
         viewport.h,
         recentSet,
-        revisionRef.current
+        revisionRef.current,
+        aspectOptions
       );
       recordRecent(
         nextSlots.map((s) => s.photo.id),
@@ -475,6 +488,7 @@ export const SlideshowCanvas: React.FC<SlideshowCanvasProps> = ({
       viewport.h,
       recordRecent,
       chooseNextKenBurnsIndex,
+      aspectOptions,
     ]
   );
 
@@ -499,7 +513,8 @@ export const SlideshowCanvas: React.FC<SlideshowCanvasProps> = ({
         recentSet,
         `dyn-${dynamicCellIdRef.current}`,
         revisionRef.current,
-        kenBurnsIndexRef.current
+        kenBurnsIndexRef.current,
+        aspectOptions
       );
       if (!result) return false;
 
@@ -519,7 +534,7 @@ export const SlideshowCanvas: React.FC<SlideshowCanvasProps> = ({
 
       return true;
     },
-    [pool, settings.maxPanels, viewport.w, viewport.h, recordRecent, chooseNextKenBurnsIndex]
+    [pool, settings.maxPanels, viewport.w, viewport.h, recordRecent, chooseNextKenBurnsIndex, aspectOptions]
   );
 
   const triggerMergeFrame = useCallback(
@@ -600,7 +615,13 @@ export const SlideshowCanvas: React.FC<SlideshowCanvasProps> = ({
       const nextSlots = prev.map((s, idx) => {
         if (!swapIndices.has(idx)) return s;
         const ratio = cellAspectRatio(s.cell, viewport.w, viewport.h);
-        const replacement = pickBestPhotoForCell(ratio, pool, excludeIds, recentSet);
+        const replacement = pickBestPhotoForCell(
+          ratio,
+          pool,
+          excludeIds,
+          recentSet,
+          aspectOptions
+        );
         excludeIds.add(replacement.id);
         newlyAddedIds.push(replacement.id);
         revisionRef.current += 1;
@@ -631,7 +652,7 @@ export const SlideshowCanvas: React.FC<SlideshowCanvasProps> = ({
       setKenBurnsIndex(nextKbIdx);
       setFeaturedIndex(primaryIdx);
     },
-    [pool, viewport.w, viewport.h, recordRecent, chooseNextKenBurnsIndex]
+    [pool, viewport.w, viewport.h, recordRecent, chooseNextKenBurnsIndex, aspectOptions]
   );
 
   // Build initial spread or rebuild when library/maxPanels/active gallery changes
@@ -867,7 +888,7 @@ export const SlideshowCanvas: React.FC<SlideshowCanvasProps> = ({
           <button
             onClick={(e) => {
               e.stopPropagation();
-              onOpenManager('library');
+              onOpenManager('galleries');
             }}
             className="inline-flex items-center gap-2 px-5 py-2.5 rounded-lg bg-[#e5a93b] text-[#0b0b0c] text-sm font-medium hover:bg-[#f0bc5c] transition-colors cursor-pointer"
           >
@@ -1061,7 +1082,7 @@ export const SlideshowCanvas: React.FC<SlideshowCanvasProps> = ({
           <div className="w-px h-4 bg-white/15 mx-1" aria-hidden="true" />
 
           <button
-            onClick={() => onOpenManager('library')}
+            onClick={() => onOpenManager('galleries')}
             className="h-9 px-3.5 inline-flex items-center gap-1.5 rounded-full bg-[#e5a93b] text-[#0b0b0c] text-xs font-medium hover:bg-[#f0bc5c] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
           >
             <SlidersHorizontal className="w-3.5 h-3.5" />
@@ -1071,12 +1092,12 @@ export const SlideshowCanvas: React.FC<SlideshowCanvasProps> = ({
       </div>
 
       {/* Subtle corner manage button for touch screens before pointer move */}
-      {!hudVisible && photos.length > 0 && (
+      {!hudVisible && !kioskMode && (settings.showCornerSettings ?? true) && photos.length > 0 && (
         <button
           aria-label="Open management console"
           onClick={(e) => {
             e.stopPropagation();
-            onOpenManager('library');
+            onOpenManager('galleries');
           }}
           className="fixed top-5 right-5 z-20 h-9 w-9 rounded-full bg-black/25 hover:bg-black/60 text-white/40 hover:text-white/95 inline-flex items-center justify-center transition-all duration-300 opacity-30 hover:opacity-100 cursor-pointer"
         >

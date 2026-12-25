@@ -51,7 +51,10 @@ export const api = {
       body: JSON.stringify({ name, description }),
     }),
 
-  updateGallery: (id: string, patch: Partial<Pick<Gallery, 'name' | 'description' | 'coverPhotoId'>>) =>
+  updateGallery: (
+    id: string,
+    patch: Partial<Pick<Gallery, 'name' | 'description' | 'coverPhotoId'>> & { photoIds?: string[] }
+  ) =>
     jsonRequest<Gallery>(`/api/galleries/${encodeURIComponent(id)}`, {
       method: 'PATCH',
       body: JSON.stringify(patch),

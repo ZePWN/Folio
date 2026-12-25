@@ -1,9 +1,26 @@
-import React, { useEffect, useState } from 'react';
-import { CalendarClock, Play, Plus, Trash2 } from 'lucide-react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  CalendarClock,
+  Check,
+  FileArchive,
+  FolderMinus,
+  FolderPlus,
+  ImageIcon,
+  ImagePlus,
+  Pencil,
+  Play,
+  Plus,
+  RotateCcw,
+  Search,
+  Trash2,
+  Upload,
+  X,
+} from 'lucide-react';
 import { api } from '../../lib/api';
-import { resolveActiveScheduleRule } from '../../shared/types';
+import { classifyAspectRatio, formatBytes, resolveActiveScheduleRule } from '../../shared/types';
 import type { DisplaySettings, Gallery, PhotoItem, PlaybackMode, ScheduleRule } from '../../shared/types';
 import { ConfirmModal } from '../ConfirmModal';
+import { EditGalleryModal } from './EditGalleryModal';
 
 interface GalleriesTabProps {
   photos: PhotoItem[];
@@ -26,29 +43,127 @@ export const GalleriesTab: React.FC<GalleriesTabProps> = ({
   onRefresh,
   onToast,
 }) => {
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Gallery management state
   const [newName, setNewName] = useState('');
-  const [newDesc, setNewDesc] = useState('');
+  const [editingGallery, setEditingGallery] = useState<Gallery | null>(null);
+  const [galleryToDelete, setGalleryToDelete] = useState<Gallery | null>(null);
+
+  // Unified filter & upload state (selecting a gallery card scopes both)
+  const [filterGallery, setFilterGallery] = useState<string>('all');
+  const [uploadTargetGallery, setUploadTargetGallery] = useState<string>('');
+  const [dragging, setDragging] = useState(false);
+  const [uploading, setUploading] = useState(false);
+  const [search, setSearch] = useState('');
+  const [filterAspect, setFilterAspect] = useState<string>('all');
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
+  const [assignGalleryId, setAssignGalleryId] = useState<string>('');
+
+  // Photo editor & delete state
+  const [editingPhoto, setEditingPhoto] = useState<PhotoItem | null>(null);
+  const [editTitle, setEditTitle] = useState('');
+  const [editGalleries, setEditGalleries] = useState<Set<string>>(() => new Set());
+  const [confirmDeletePhotos, setConfirmDeletePhotos] = useState<{ ids: string[]; label: string } | null>(null);
+
+  // Schedules state
   const [draftSchedules, setDraftSchedules] = useState<ScheduleRule[]>(schedules);
   const [savingSchedules, setSavingSchedules] = useState(false);
-  const [galleryToDelete, setGalleryToDelete] = useState<Gallery | null>(null);
 
   useEffect(() => {
     setDraftSchedules(schedules);
   }, [schedules]);
 
+  // Reset gallery filter if the selected gallery was deleted
+  useEffect(() => {
+    if (
+      filterGallery !== 'all' &&
+      filterGallery !== 'unassigned' &&
+      !galleries.some((g) => g.id === filterGallery)
+    ) {
+      setFilterGallery('all');
+      setUploadTargetGallery('');
+    }
+  }, [galleries, filterGallery]);
+
+  // Capture Escape when the photo editor modal is open so it doesn't close the console
+  useEffect(() => {
+    if (!editingPhoto) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.stopImmediatePropagation();
+        setEditingPhoto(null);
+      }
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
+  }, [editingPhoto]);
+
   const activeRule = resolveActiveScheduleRule(schedules, new Date());
 
+  const activeFilterGalleryObj = useMemo(
+    () => galleries.find((g) => g.id === filterGallery) || null,
+    [galleries, filterGallery]
+  );
+
+  const selectGalleryFilter = (nextFilter: string) => {
+    setFilterGallery(nextFilter);
+    setSelectedIds(new Set());
+    if (nextFilter === 'all' || nextFilter === 'unassigned') {
+      setUploadTargetGallery('');
+    } else {
+      setUploadTargetGallery(nextFilter);
+    }
+  };
+
+  const filteredPhotos = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return photos.filter((p) => {
+      if (filterGallery === 'unassigned' && p.galleryIds.length > 0) return false;
+      if (
+        filterGallery !== 'all' &&
+        filterGallery !== 'unassigned' &&
+        !p.galleryIds.includes(filterGallery)
+      ) {
+        return false;
+      }
+      if (filterAspect !== 'all' && classifyAspectRatio(p.aspectRatio) !== filterAspect) {
+        return false;
+      }
+      if (q) {
+        const hay = `${p.title} ${p.filename} ${p.exif?.camera || ''} ${p.exif?.location || ''}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [photos, search, filterGallery, filterAspect]);
+
+  // Gallery CRUD handlers
   const handleCreateGallery = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newName.trim()) return;
     try {
-      await api.createGallery(newName.trim(), newDesc.trim());
+      const created = await api.createGallery(newName.trim(), '');
       setNewName('');
-      setNewDesc('');
       await onRefresh();
-      onToast('Gallery created.');
+      selectGalleryFilter(created.id);
+      onToast(`Created "${created.name}".`);
     } catch (err) {
       onToast(err instanceof Error ? err.message : 'Could not create gallery.', 'error');
+    }
+  };
+
+  const handleSaveGalleryEdit = async (
+    galleryId: string,
+    patch: { name: string; description: string; coverPhotoId: string | null; photoIds: string[] }
+  ) => {
+    try {
+      await api.updateGallery(galleryId, patch);
+      await onRefresh();
+      onToast(`Updated "${patch.name}".`);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Could not update gallery.', 'error');
+      throw err;
     }
   };
 
@@ -56,6 +171,9 @@ export const GalleriesTab: React.FC<GalleriesTabProps> = ({
     if (!galleryToDelete) return;
     try {
       await api.deleteGallery(galleryToDelete.id);
+      if (filterGallery === galleryToDelete.id) {
+        selectGalleryFilter('all');
+      }
       await onRefresh();
       onToast(`Deleted "${galleryToDelete.name}".`);
     } catch (err) {
@@ -65,6 +183,129 @@ export const GalleriesTab: React.FC<GalleriesTabProps> = ({
     }
   };
 
+  // Upload & Photo handlers
+  const handleUploadFiles = async (fileList: FileList | File[]) => {
+    const files = Array.from(fileList);
+    if (files.length === 0) return;
+    setUploading(true);
+    try {
+      const targetGalleries = uploadTargetGallery ? [uploadTargetGallery] : [];
+      const res = await api.uploadFiles(files, targetGalleries, 'upload');
+      await onRefresh();
+      if (res.addedCount > 0) {
+        const targetName = galleries.find((g) => g.id === uploadTargetGallery)?.name;
+        const where = targetName ? ` to "${targetName}"` : '';
+        const extra = res.skipped.length > 0 ? ` (${res.skipped.length} skipped)` : '';
+        onToast(`Added ${res.addedCount} photo${res.addedCount === 1 ? '' : 's'}${where}${extra}.`);
+      } else {
+        onToast(
+          res.skipped.length > 0
+            ? `No valid images added. Skipped: ${res.skipped.slice(0, 2).join(', ')}`
+            : 'No supported image files found.',
+          'error'
+        );
+      }
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Upload failed.', 'error');
+    } finally {
+      setUploading(false);
+    }
+  };
+
+  const toggleSelectPhoto = (id: string) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const openPhotoEditor = (photo: PhotoItem) => {
+    setEditingPhoto(photo);
+    setEditTitle(photo.title);
+    setEditGalleries(new Set(photo.galleryIds));
+  };
+
+  const savePhotoEditor = async () => {
+    if (!editingPhoto) return;
+    try {
+      await api.updatePhoto(editingPhoto.id, {
+        title: editTitle.trim() || editingPhoto.title,
+        galleryIds: Array.from(editGalleries),
+      });
+      await onRefresh();
+      setEditingPhoto(null);
+      onToast('Photo details updated.');
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Could not update photo.', 'error');
+    }
+  };
+
+  const handleBulkAssign = async () => {
+    if (!assignGalleryId || selectedIds.size === 0) return;
+    try {
+      await api.bulkAssignPhotos(Array.from(selectedIds), assignGalleryId, 'add');
+      await onRefresh();
+      onToast(`Assigned ${selectedIds.size} photo${selectedIds.size === 1 ? '' : 's'}.`);
+      setSelectedIds(new Set());
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Assignment failed.', 'error');
+    }
+  };
+
+  const handleBulkRemoveFromActiveGallery = async () => {
+    if (!activeFilterGalleryObj || selectedIds.size === 0) return;
+    try {
+      await api.bulkAssignPhotos(Array.from(selectedIds), activeFilterGalleryObj.id, 'remove');
+      await onRefresh();
+      onToast(
+        `Removed ${selectedIds.size} photo${selectedIds.size === 1 ? '' : 's'} from "${activeFilterGalleryObj.name}".`
+      );
+      setSelectedIds(new Set());
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Could not update gallery.', 'error');
+    }
+  };
+
+  const executeDeletePhotos = async () => {
+    if (!confirmDeletePhotos) return;
+    try {
+      if (confirmDeletePhotos.ids.length === 1) {
+        await api.deletePhoto(confirmDeletePhotos.ids[0]);
+      } else {
+        await api.bulkDeletePhotos(confirmDeletePhotos.ids);
+      }
+      await onRefresh();
+      setSelectedIds(new Set());
+      if (editingPhoto && confirmDeletePhotos.ids.includes(editingPhoto.id)) {
+        setEditingPhoto(null);
+      }
+      onToast(
+        `Removed ${confirmDeletePhotos.ids.length} photo${confirmDeletePhotos.ids.length === 1 ? '' : 's'}.`
+      );
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Delete failed.', 'error');
+    } finally {
+      setConfirmDeletePhotos(null);
+    }
+  };
+
+  const handleRestoreSamples = async () => {
+    try {
+      const res = await api.resetSamples();
+      await onRefresh();
+      onToast(
+        res.restored > 0
+          ? `Restored ${res.restored} curated sample photo${res.restored === 1 ? '' : 's'}.`
+          : 'All curated samples are already present.'
+      );
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Could not restore samples.', 'error');
+    }
+  };
+
+  // Schedule handlers
   const addScheduleRule = () => {
     const fallbackGallery = galleries[0]?.id;
     if (!fallbackGallery) {
@@ -113,6 +354,14 @@ export const GalleriesTab: React.FC<GalleriesTabProps> = ({
     }
   };
 
+  const aspectLabel = (ratio: number) => {
+    const cls = classifyAspectRatio(ratio);
+    if (cls === 'wide') return 'Wide';
+    if (cls === 'landscape') return 'Landscape';
+    if (cls === 'square') return 'Square';
+    return 'Portrait';
+  };
+
   const modes: Array<{ id: PlaybackMode; title: string; desc: string }> = [
     {
       id: 'shuffle_all',
@@ -131,9 +380,11 @@ export const GalleriesTab: React.FC<GalleriesTabProps> = ({
     },
   ];
 
+  const uploadTargetName = galleries.find((g) => g.id === uploadTargetGallery)?.name;
+
   return (
     <div className="space-y-12">
-      {/* Playback Mode */}
+      {/* 1. Playback Source */}
       <section className="space-y-4">
         <div>
           <h2 className="font-[var(--font-display)] text-lg font-medium text-[#f4f4f5]">
@@ -162,7 +413,9 @@ export const GalleriesTab: React.FC<GalleriesTabProps> = ({
                   <span className={`text-sm font-medium ${active ? 'text-[#e5a93b]' : 'text-[#f4f4f5]'}`}>
                     {m.title}
                   </span>
-                  {active && <span className="text-[11px] font-[var(--font-mono)] text-[#e5a93b]">Active</span>}
+                  {active && (
+                    <span className="text-[11px] font-[var(--font-mono)] text-[#e5a93b]">Active</span>
+                  )}
                 </div>
                 <p className="mt-1.5 text-xs text-[#a1a1aa] leading-relaxed">{m.desc}</p>
               </button>
@@ -190,7 +443,7 @@ export const GalleriesTab: React.FC<GalleriesTabProps> = ({
         )}
       </section>
 
-      {/* Galleries List + Creator */}
+      {/* 2. Galleries Grid + Inline Creator */}
       <section className="space-y-5 pt-8 border-t border-[#222226]">
         <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
           <div>
@@ -198,7 +451,7 @@ export const GalleriesTab: React.FC<GalleriesTabProps> = ({
               Galleries
             </h2>
             <p className="text-sm text-[#a1a1aa] mt-0.5">
-              Organize photographs into curated moods or time-of-day sets.
+              Select a gallery to filter photographs and upload directly into it, or edit its details and cover.
             </p>
           </div>
 
@@ -222,15 +475,106 @@ export const GalleriesTab: React.FC<GalleriesTabProps> = ({
         </div>
 
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
+          {/* All Photos overview card */}
+          <div
+            onClick={() => selectGalleryFilter('all')}
+            role="button"
+            tabIndex={0}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault();
+                selectGalleryFilter('all');
+              }
+            }}
+            className={`rounded-xl overflow-hidden bg-[#111113] border transition-colors flex flex-col cursor-pointer ${
+              filterGallery === 'all'
+                ? 'border-[#e5a93b]/80'
+                : 'border-[#222226] hover:border-[#34343a]'
+            }`}
+          >
+            <div className="aspect-[16/9] bg-[#0a0a0c] overflow-hidden relative">
+              {photos[0] ? (
+                <img
+                  src={photos[0].url}
+                  alt="All Photographs"
+                  referrerPolicy="no-referrer"
+                  className="w-full h-full object-cover"
+                />
+              ) : (
+                <div className="w-full h-full flex flex-col items-center justify-center gap-1.5 text-xs text-[#71717a]">
+                  <ImageIcon className="w-5 h-5 text-[#52525b]" />
+                  <span>No photos uploaded yet</span>
+                </div>
+              )}
+            </div>
+
+            <div className="p-4 flex flex-col flex-1 gap-3">
+              <div>
+                <div className="flex items-center justify-between gap-2">
+                  <h3 className="font-[var(--font-serif)] text-xl text-[#f4f4f5] leading-tight truncate">
+                    All Photographs
+                  </h3>
+                  <span className="font-[var(--font-mono)] text-[11px] text-[#8e8e96] tabular-nums shrink-0">
+                    {photos.length} {photos.length === 1 ? 'photo' : 'photos'}
+                  </span>
+                </div>
+                <p className="mt-1 text-xs text-[#a1a1aa] line-clamp-2">
+                  {filterGallery === 'all'
+                    ? 'Showing entire library below.'
+                    : 'View every photograph across all galleries.'}
+                </p>
+              </div>
+
+              <div className="mt-auto pt-2 flex items-center justify-between gap-2 border-t border-[#222226]">
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    void onUpdateSettings({ playbackMode: 'shuffle_all', activeGalleryId: null });
+                  }}
+                  className={`inline-flex items-center gap-1.5 text-xs font-medium cursor-pointer transition-colors ${
+                    settings.playbackMode === 'shuffle_all'
+                      ? 'text-[#e5a93b]'
+                      : 'text-[#d4d4d8] hover:text-[#e5a93b]'
+                  }`}
+                >
+                  <Play className="w-3.5 h-3.5" />
+                  <span>
+                    {settings.playbackMode === 'shuffle_all' ? 'Now Showing' : 'Shuffle on Displays'}
+                  </span>
+                </button>
+                {filterGallery === 'all' && (
+                  <span className="text-[11px] font-[var(--font-mono)] text-[#e5a93b]">Viewing</span>
+                )}
+              </div>
+            </div>
+          </div>
+
+          {/* Individual Gallery Cards */}
           {galleries.map((g) => {
             const members = photos.filter((p) => p.galleryIds.includes(g.id));
-            const cover = members[0] || photos.find((p) => p.id === g.coverPhotoId);
+            const cover =
+              (g.coverPhotoId ? photos.find((p) => p.id === g.coverPhotoId) : undefined) || members[0];
             const isPlaying = settings.playbackMode === 'gallery' && settings.activeGalleryId === g.id;
+            const isSelected = filterGallery === g.id;
 
             return (
               <div
                 key={g.id}
-                className="rounded-xl overflow-hidden bg-[#111113] border border-[#222226] flex flex-col"
+                onClick={() => selectGalleryFilter(isSelected ? 'all' : g.id)}
+                role="button"
+                tabIndex={0}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    selectGalleryFilter(isSelected ? 'all' : g.id);
+                  }
+                }}
+                className={`rounded-xl overflow-hidden bg-[#111113] border transition-colors flex flex-col cursor-pointer ${
+                  isSelected
+                    ? 'border-[#e5a93b]/80'
+                    : 'border-[#222226] hover:border-[#34343a]'
+                }`}
               >
                 <div className="aspect-[16/9] bg-[#0a0a0c] overflow-hidden relative">
                   {cover ? (
@@ -253,9 +597,19 @@ export const GalleriesTab: React.FC<GalleriesTabProps> = ({
                       <h3 className="font-[var(--font-serif)] text-xl text-[#f4f4f5] leading-tight truncate">
                         {g.name}
                       </h3>
-                      <span className="font-[var(--font-mono)] text-[11px] text-[#8e8e96] tabular-nums shrink-0">
-                        {members.length} photos
-                      </span>
+                      <div className="flex items-center gap-1.5 font-[var(--font-mono)] text-[11px] tabular-nums shrink-0">
+                        {isSelected && (
+                          <>
+                            <span className="text-[#e5a93b]">Viewing</span>
+                            <span className="text-[#52525b]" aria-hidden="true">
+                              ·
+                            </span>
+                          </>
+                        )}
+                        <span className="text-[#8e8e96]">
+                          {members.length} {members.length === 1 ? 'photo' : 'photos'}
+                        </span>
+                      </div>
                     </div>
                     {g.description && (
                       <p className="mt-1 text-xs text-[#a1a1aa] line-clamp-2">{g.description}</p>
@@ -265,13 +619,14 @@ export const GalleriesTab: React.FC<GalleriesTabProps> = ({
                   <div className="mt-auto pt-2 flex items-center justify-between gap-2 border-t border-[#222226]">
                     <button
                       type="button"
-                      onClick={() =>
+                      onClick={(e) => {
+                        e.stopPropagation();
                         void onUpdateSettings({
                           playbackMode: 'gallery',
                           activeGalleryId: g.id,
-                        })
-                      }
-                      className={`inline-flex items-center gap-1.5 text-xs font-medium cursor-pointer transition-colors ${
+                        });
+                      }}
+                      className={`inline-flex items-center gap-1.5 text-xs font-medium cursor-pointer transition-colors whitespace-nowrap shrink-0 ${
                         isPlaying ? 'text-[#e5a93b]' : 'text-[#d4d4d8] hover:text-[#e5a93b]'
                       }`}
                     >
@@ -279,14 +634,32 @@ export const GalleriesTab: React.FC<GalleriesTabProps> = ({
                       <span>{isPlaying ? 'Now Showing' : 'Show on Displays'}</span>
                     </button>
 
-                    <button
-                      type="button"
-                      onClick={() => setGalleryToDelete(g)}
-                      aria-label={`Delete ${g.name}`}
-                      className="p-1.5 rounded-md text-[#71717a] hover:text-red-400 hover:bg-white/5 transition-colors cursor-pointer"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
+                    <div className="flex items-center gap-1 shrink-0">
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setEditingGallery(g);
+                        }}
+                        aria-label={`Edit ${g.name}`}
+                        className="h-7 px-2.5 rounded-md text-xs text-[#d4d4d8] hover:text-[#f4f4f5] hover:bg-white/8 inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                      >
+                        <Pencil className="w-3.5 h-3.5" />
+                        <span>Edit</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setGalleryToDelete(g);
+                        }}
+                        aria-label={`Delete ${g.name}`}
+                        className="p-1.5 rounded-md text-[#71717a] hover:text-red-400 hover:bg-white/5 transition-colors cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
                   </div>
                 </div>
               </div>
@@ -295,7 +668,331 @@ export const GalleriesTab: React.FC<GalleriesTabProps> = ({
         </div>
       </section>
 
-      {/* Time-Based Schedule Rules */}
+      {/* 3. Photographs & Context-Aware Uploader */}
+      <section className="space-y-6 pt-8 border-t border-[#222226]">
+        <div className="flex flex-wrap items-end justify-between gap-3">
+          <div>
+            <h2 className="font-[var(--font-display)] text-lg font-medium text-[#f4f4f5]">
+              {activeFilterGalleryObj
+                ? `Photographs in ${activeFilterGalleryObj.name}`
+                : filterGallery === 'unassigned'
+                  ? 'Unassigned Photographs'
+                  : 'All Photographs'}
+            </h2>
+            <p className="text-sm text-[#a1a1aa] mt-0.5">
+              Upload new images or ZIP archives, inspect EXIF details, or organize photos across galleries.
+            </p>
+          </div>
+
+          {activeFilterGalleryObj && (
+            <div className="flex items-center gap-3 text-xs">
+              <button
+                type="button"
+                onClick={() => setEditingGallery(activeFilterGalleryObj)}
+                className="text-[#e5a93b] hover:text-[#f0bc5c] inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <Pencil className="w-3.5 h-3.5" />
+                <span>Edit gallery details</span>
+              </button>
+              <span className="text-[#3f3f46]" aria-hidden="true">
+                ·
+              </span>
+              <button
+                type="button"
+                onClick={() => selectGalleryFilter('all')}
+                className="text-[#a1a1aa] hover:text-[#f4f4f5] cursor-pointer"
+              >
+                Show all photos
+              </button>
+            </div>
+          )}
+        </div>
+
+        {/* Drop zone for individual photos or ZIP archives */}
+        <div
+          onDragOver={(e) => {
+            e.preventDefault();
+            setDragging(true);
+          }}
+          onDragLeave={() => setDragging(false)}
+          onDrop={(e) => {
+            e.preventDefault();
+            setDragging(false);
+            if (e.dataTransfer.files?.length) {
+              void handleUploadFiles(e.dataTransfer.files);
+            }
+          }}
+          className={`rounded-xl border border-dashed transition-colors p-6 sm:p-7 flex flex-col sm:flex-row sm:items-center justify-between gap-5 ${
+            dragging
+              ? 'border-[#e5a93b] bg-[#e5a93b]/8'
+              : 'border-[#2f2f34] bg-[#111113] hover:border-[#44444a]'
+          }`}
+        >
+          <div className="space-y-1">
+            <div className="flex items-center gap-2 text-[#f4f4f5] font-medium text-base">
+              <Upload className="w-4 h-4 text-[#e5a93b]" />
+              <span>
+                {uploadTargetName
+                  ? `Upload photos or ZIP archives to ${uploadTargetName}`
+                  : 'Upload photos or ZIP archives'}
+              </span>
+            </div>
+            <p className="text-sm text-[#a1a1aa] max-w-xl leading-relaxed">
+              Drop JPEG, PNG, WebP, GIF, AVIF images or ZIP folders. Dimensions and EXIF metadata are extracted automatically.
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-3 shrink-0">
+            <select
+              aria-label="Target gallery for uploads"
+              value={uploadTargetGallery}
+              onChange={(e) => setUploadTargetGallery(e.target.value)}
+              className="h-10 rounded-lg bg-[#19191d] border border-[#2c2c31] px-3 text-sm text-[#e4e4e7] focus:outline-none focus:border-[#e5a93b]"
+            >
+              <option value="">No gallery (All only)</option>
+              {galleries.map((g) => (
+                <option key={g.id} value={g.id}>
+                  Add to: {g.name}
+                </option>
+              ))}
+            </select>
+
+            <input
+              ref={fileInputRef}
+              type="file"
+              multiple
+              accept="image/*,.zip"
+              className="hidden"
+              onChange={(e) => {
+                if (e.target.files?.length) {
+                  void handleUploadFiles(e.target.files);
+                  e.target.value = '';
+                }
+              }}
+            />
+
+            <button
+              type="button"
+              disabled={uploading}
+              onClick={() => fileInputRef.current?.click()}
+              className="h-10 px-4 rounded-lg bg-[#e5a93b] text-[#0b0b0c] text-sm font-medium inline-flex items-center gap-2 hover:bg-[#f0bc5c] disabled:opacity-60 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              {uploading ? (
+                <FileArchive className="w-4 h-4 animate-pulse" />
+              ) : (
+                <ImagePlus className="w-4 h-4" />
+              )}
+              <span>{uploading ? 'Processing...' : 'Select Files'}</span>
+            </button>
+          </div>
+        </div>
+
+        {/* Filter & search bar */}
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 pb-4 border-b border-[#222226]">
+          <div className="flex flex-wrap items-center gap-3">
+            <div className="relative">
+              <Search className="w-4 h-4 text-[#71717a] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type="text"
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder="Search titles, cameras..."
+                className="h-9 pl-9 pr-3 w-56 rounded-lg bg-[#141416] border border-[#262629] text-sm text-[#f4f4f5] placeholder:text-[#71717a] focus:outline-none focus:border-[#e5a93b]"
+              />
+            </div>
+
+            <select
+              aria-label="Filter by gallery"
+              value={filterGallery}
+              onChange={(e) => selectGalleryFilter(e.target.value)}
+              className="h-9 rounded-lg bg-[#141416] border border-[#262629] px-3 text-sm text-[#e4e4e7] focus:outline-none focus:border-[#e5a93b]"
+            >
+              <option value="all">All galleries ({photos.length})</option>
+              <option value="unassigned">Unassigned</option>
+              {galleries.map((g) => (
+                <option key={g.id} value={g.id}>
+                  {g.name}
+                </option>
+              ))}
+            </select>
+
+            <select
+              aria-label="Filter by orientation"
+              value={filterAspect}
+              onChange={(e) => setFilterAspect(e.target.value)}
+              className="h-9 rounded-lg bg-[#141416] border border-[#262629] px-3 text-sm text-[#e4e4e7] focus:outline-none focus:border-[#e5a93b]"
+            >
+              <option value="all">All ratios</option>
+              <option value="wide">Wide (16:9+)</option>
+              <option value="landscape">Landscape (3:2 / 4:3)</option>
+              <option value="square">Square (1:1)</option>
+              <option value="portrait">Portrait (3:4 / 9:16)</option>
+            </select>
+          </div>
+
+          <div className="flex items-center gap-4 text-xs text-[#a1a1aa]">
+            <span className="tabular-nums">
+              Showing {filteredPhotos.length} of {photos.length}
+            </span>
+            <button
+              type="button"
+              onClick={handleRestoreSamples}
+              className="inline-flex items-center gap-1.5 text-[#a1a1aa] hover:text-[#f4f4f5] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              <span>Restore Samples</span>
+            </button>
+          </div>
+        </div>
+
+        {/* Bulk selection bar */}
+        {selectedIds.size > 0 && (
+          <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 rounded-lg bg-[#18181b] border border-[#2e2e33]">
+            <div className="flex items-center gap-3 text-sm text-[#f4f4f5]">
+              <span className="tabular-nums font-medium">{selectedIds.size} selected</span>
+              <button
+                type="button"
+                onClick={() => setSelectedIds(new Set())}
+                className="text-xs text-[#a1a1aa] hover:text-[#f4f4f5] cursor-pointer"
+              >
+                Clear
+              </button>
+            </div>
+            <div className="flex flex-wrap items-center gap-2.5">
+              {activeFilterGalleryObj && (
+                <button
+                  type="button"
+                  onClick={handleBulkRemoveFromActiveGallery}
+                  className="h-8 px-3 rounded-md bg-[#26262a] hover:bg-[#323238] text-xs text-[#f4f4f5] inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <FolderMinus className="w-3.5 h-3.5" />
+                  <span>Remove from Gallery</span>
+                </button>
+              )}
+
+              <select
+                aria-label="Gallery to assign"
+                value={assignGalleryId}
+                onChange={(e) => setAssignGalleryId(e.target.value)}
+                className="h-8 rounded-md bg-[#111113] border border-[#2c2c31] px-2.5 text-xs text-[#e4e4e7]"
+              >
+                <option value="">Choose gallery...</option>
+                {galleries.map((g) => (
+                  <option key={g.id} value={g.id}>
+                    {g.name}
+                  </option>
+                ))}
+              </select>
+              <button
+                type="button"
+                disabled={!assignGalleryId}
+                onClick={handleBulkAssign}
+                className="h-8 px-3 rounded-md bg-[#26262a] hover:bg-[#323238] disabled:opacity-45 text-xs text-[#f4f4f5] inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <FolderPlus className="w-3.5 h-3.5" />
+                <span>Assign</span>
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  setConfirmDeletePhotos({
+                    ids: Array.from(selectedIds),
+                    label: `${selectedIds.size} selected photo${selectedIds.size === 1 ? '' : 's'}`,
+                  })
+                }
+                className="h-8 px-3 rounded-md bg-red-950/60 hover:bg-red-900/70 text-xs text-red-200 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>Delete</span>
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Photo grid */}
+        {filteredPhotos.length === 0 ? (
+          <div className="py-16 text-center space-y-2">
+            <p className="text-sm text-[#e4e4e7]">
+              {activeFilterGalleryObj
+                ? `No photographs in "${activeFilterGalleryObj.name}" yet.`
+                : 'No photographs match the current filter.'}
+            </p>
+            <p className="text-xs text-[#71717a]">
+              {activeFilterGalleryObj
+                ? 'Drop images above to upload straight into this gallery, or click Edit on the gallery to add existing photos.'
+                : 'Upload images above or clear your search criteria.'}
+            </p>
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-5">
+            {filteredPhotos.map((photo) => {
+              const isSelected = selectedIds.has(photo.id);
+              const galleryNames = photo.galleryIds
+                .map((gid) => galleries.find((g) => g.id === gid)?.name)
+                .filter(Boolean) as string[];
+
+              return (
+                <div
+                  key={photo.id}
+                  className={`group rounded-xl overflow-hidden bg-[#111113] border transition-colors ${
+                    isSelected ? 'border-[#e5a93b]' : 'border-[#222226] hover:border-[#34343a]'
+                  }`}
+                >
+                  <div className="relative aspect-[4/3] bg-[#09090b] overflow-hidden">
+                    <img
+                      src={photo.url}
+                      alt={photo.title}
+                      referrerPolicy="no-referrer"
+                      onClick={() => openPhotoEditor(photo)}
+                      className="w-full h-full object-cover cursor-pointer transition-transform duration-500 group-hover:scale-[1.03]"
+                    />
+                    <button
+                      type="button"
+                      aria-label={isSelected ? `Deselect ${photo.title}` : `Select ${photo.title}`}
+                      onClick={() => toggleSelectPhoto(photo.id)}
+                      className={`absolute top-2.5 left-2.5 h-6 w-6 rounded-md border flex items-center justify-center transition-all cursor-pointer ${
+                        isSelected
+                          ? 'bg-[#e5a93b] border-[#e5a93b] text-[#0b0b0c]'
+                          : 'bg-black/55 border-white/25 text-transparent hover:border-white/60 group-hover:opacity-100'
+                      }`}
+                    >
+                      <Check className="w-3.5 h-3.5 stroke-[2.5]" />
+                    </button>
+                  </div>
+
+                  <div className="p-3.5 space-y-1">
+                    <button
+                      type="button"
+                      onClick={() => openPhotoEditor(photo)}
+                      className="w-full text-left font-medium text-sm text-[#f4f4f5] truncate hover:text-[#e5a93b] transition-colors cursor-pointer"
+                    >
+                      {photo.title}
+                    </button>
+                    <div className="flex items-center gap-1.5 text-[12px] text-[#8e8e96] truncate">
+                      <span>{aspectLabel(photo.aspectRatio)}</span>
+                      <span aria-hidden="true">·</span>
+                      <span className="font-[var(--font-mono)] text-[11px] tabular-nums">
+                        {photo.width}×{photo.height}
+                      </span>
+                      {photo.sizeBytes > 0 && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span className="tabular-nums">{formatBytes(photo.sizeBytes)}</span>
+                        </>
+                      )}
+                    </div>
+                    <div className="text-[12px] text-[#71717a] truncate">
+                      {galleryNames.length > 0 ? galleryNames.join(' · ') : 'Unassigned'}
+                    </div>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </section>
+
+      {/* 4. Time-Based Schedule Rules */}
       <section className="space-y-5 pt-8 border-t border-[#222226]">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
           <div>
@@ -417,6 +1114,154 @@ export const GalleriesTab: React.FC<GalleriesTabProps> = ({
         </div>
       </section>
 
+      {/* Edit Gallery Modal */}
+      <EditGalleryModal
+        gallery={editingGallery}
+        photos={photos}
+        onSave={handleSaveGalleryEdit}
+        onClose={() => setEditingGallery(null)}
+      />
+
+      {/* Photo Edit Modal */}
+      {editingPhoto && (
+        <div
+          className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4"
+          onClick={() => setEditingPhoto(null)}
+        >
+          <div
+            className="w-full max-w-3xl rounded-xl bg-[#141416] border border-[#262629] overflow-hidden grid grid-cols-1 md:grid-cols-2 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="bg-[#08080a] flex items-center justify-center min-h-[240px]">
+              <img
+                src={editingPhoto.url}
+                alt={editingPhoto.title}
+                referrerPolicy="no-referrer"
+                className="w-full h-full max-h-[460px] object-contain"
+              />
+            </div>
+
+            <div className="p-6 flex flex-col gap-5">
+              <div className="flex items-start justify-between gap-4">
+                <div>
+                  <h3 className="font-[var(--font-display)] text-lg font-medium text-[#f4f4f5]">
+                    Edit Photograph
+                  </h3>
+                  <p className="text-xs text-[#71717a] mt-0.5 truncate max-w-[240px]">
+                    {editingPhoto.filename}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setEditingPhoto(null)}
+                  className="p-1.5 rounded-lg text-[#a1a1aa] hover:text-[#f4f4f5] hover:bg-white/5 cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <label className="space-y-1.5 block">
+                <span className="text-xs text-[#a1a1aa]">Display Title</span>
+                <input
+                  type="text"
+                  value={editTitle}
+                  onChange={(e) => setEditTitle(e.target.value)}
+                  className="w-full h-10 rounded-lg bg-[#0d0d0f] border border-[#2a2a2f] px-3 text-sm text-[#f4f4f5] focus:outline-none focus:border-[#e5a93b]"
+                />
+              </label>
+
+              <div className="space-y-2">
+                <span className="text-xs text-[#a1a1aa] block">Galleries</span>
+                <div className="flex flex-wrap gap-2">
+                  {galleries.length === 0 ? (
+                    <span className="text-xs text-[#71717a]">No galleries created yet.</span>
+                  ) : (
+                    galleries.map((g) => {
+                      const active = editGalleries.has(g.id);
+                      return (
+                        <button
+                          key={g.id}
+                          type="button"
+                          onClick={() =>
+                            setEditGalleries((prev) => {
+                              const next = new Set(prev);
+                              if (next.has(g.id)) next.delete(g.id);
+                              else next.add(g.id);
+                              return next;
+                            })
+                          }
+                          className={`px-3 py-1.5 rounded-md text-xs border transition-colors cursor-pointer ${
+                            active
+                              ? 'bg-[#e5a93b]/15 border-[#e5a93b]/60 text-[#e5a93b]'
+                              : 'bg-[#0d0d0f] border-[#262629] text-[#a1a1aa] hover:text-[#f4f4f5]'
+                          }`}
+                        >
+                          {g.name}
+                        </button>
+                      );
+                    })
+                  )}
+                </div>
+              </div>
+
+              {editingPhoto.exif && (
+                <div className="pt-3 border-t border-[#222226] space-y-1.5">
+                  <span className="text-xs text-[#a1a1aa] block">Metadata & EXIF</span>
+                  <div className="grid grid-cols-2 gap-y-1.5 gap-x-3 text-xs font-[var(--font-mono)] text-[#d4d4d8] tabular-nums">
+                    {editingPhoto.exif.camera && (
+                      <div className="col-span-2 text-[#e4e4e7] font-[var(--font-sans)]">
+                        {editingPhoto.exif.camera}
+                        {editingPhoto.exif.lens ? ` · ${editingPhoto.exif.lens}` : ''}
+                      </div>
+                    )}
+                    {editingPhoto.exif.focalLength && <span>{editingPhoto.exif.focalLength}</span>}
+                    {editingPhoto.exif.aperture && <span>{editingPhoto.exif.aperture}</span>}
+                    {editingPhoto.exif.shutterSpeed && <span>{editingPhoto.exif.shutterSpeed}</span>}
+                    {editingPhoto.exif.iso && <span>ISO {editingPhoto.exif.iso}</span>}
+                    {editingPhoto.exif.dateTaken && (
+                      <span className="col-span-2 text-[#8e8e96]">{editingPhoto.exif.dateTaken}</span>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              <div className="mt-auto pt-4 flex items-center justify-between gap-3">
+                <button
+                  type="button"
+                  onClick={() =>
+                    setConfirmDeletePhotos({
+                      ids: [editingPhoto.id],
+                      label: `"${editingPhoto.title}"`,
+                    })
+                  }
+                  className="text-xs text-red-400 hover:text-red-300 inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  <span>Delete</span>
+                </button>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setEditingPhoto(null)}
+                    className="px-3.5 py-2 rounded-lg text-xs text-[#a1a1aa] hover:bg-white/5 cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    onClick={savePhotoEditor}
+                    className="px-4 py-2 rounded-lg bg-[#e5a93b] text-[#0b0b0c] text-xs font-medium hover:bg-[#f0bc5c] cursor-pointer"
+                  >
+                    Save Changes
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Delete Gallery Confirmation */}
       <ConfirmModal
         open={Boolean(galleryToDelete)}
         title="Delete gallery?"
@@ -425,6 +1270,17 @@ export const GalleriesTab: React.FC<GalleriesTabProps> = ({
         destructive
         onConfirm={handleDeleteGallery}
         onCancel={() => setGalleryToDelete(null)}
+      />
+
+      {/* Delete Photographs Confirmation */}
+      <ConfirmModal
+        open={Boolean(confirmDeletePhotos)}
+        title="Remove photographs?"
+        description={`This will permanently remove ${confirmDeletePhotos?.label || 'the selected photos'} from your gallery library and server storage.`}
+        confirmLabel="Delete"
+        destructive
+        onConfirm={executeDeletePhotos}
+        onCancel={() => setConfirmDeletePhotos(null)}
       />
     </div>
   );

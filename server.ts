@@ -12,6 +12,7 @@ import { fileURLToPath } from 'url';
 import { DEFAULT_SETTINGS } from './src/shared/types.ts';
 import type {
   AppState,
+  AspectRatioMode,
   DisplaySettings,
   Gallery,
   MetadataField,
@@ -549,6 +550,7 @@ function sanitizeSettingsPatch(patch: Record<string, unknown>, current: DisplayS
   const playbackModes = new Set<PlaybackMode>(['shuffle_all', 'gallery', 'schedule']);
   const transitionModes = new Set<TransitionMode>(['single', 'spread', 'mixed']);
   const transitionStyles = new Set<TransitionStyle>(['slide_fade', 'crossfade', 'drift']);
+  const aspectModes = new Set<AspectRatioMode>(['relaxed', 'balanced', 'strict']);
   const corners = new Set<OverlayCorner>(['bottom-left', 'bottom-right', 'top-left', 'top-right']);
   const metaFields = new Set<MetadataField>(['title', 'gallery', 'camera', 'exposure', 'date']);
 
@@ -589,6 +591,12 @@ function sanitizeSettingsPatch(patch: Record<string, unknown>, current: DisplayS
   if (patch.radiusPx !== undefined) {
     next.radiusPx = Math.round(clampNum(patch.radiusPx, 0, 20, current.radiusPx));
   }
+  if (typeof patch.aspectRatioMatch === 'boolean') {
+    next.aspectRatioMatch = patch.aspectRatioMatch;
+  }
+  if (typeof patch.aspectRatioMode === 'string' && aspectModes.has(patch.aspectRatioMode as AspectRatioMode)) {
+    next.aspectRatioMode = patch.aspectRatioMode as AspectRatioMode;
+  }
 
   if (typeof patch.showClock === 'boolean') next.showClock = patch.showClock;
   if (typeof patch.clock24h === 'boolean') next.clock24h = patch.clock24h;
@@ -614,6 +622,9 @@ function sanitizeSettingsPatch(patch: Record<string, unknown>, current: DisplayS
     next.metadataFields = patch.metadataFields.filter(
       (f): f is MetadataField => typeof f === 'string' && metaFields.has(f as MetadataField)
     );
+  }
+  if (typeof patch.showCornerSettings === 'boolean') {
+    next.showCornerSettings = patch.showCornerSettings;
   }
 
   if (typeof patch.nightDimEnabled === 'boolean') next.nightDimEnabled = patch.nightDimEnabled;
@@ -790,8 +801,27 @@ async function startServer(): Promise<void> {
     if (typeof req.body?.description === 'string') {
       gallery.description = req.body.description.trim().slice(0, 240);
     }
-    if (req.body?.coverPhotoId === null || typeof req.body?.coverPhotoId === 'string') {
-      gallery.coverPhotoId = req.body.coverPhotoId;
+    if (Array.isArray(req.body?.photoIds)) {
+      const targetSet = new Set(
+        req.body.photoIds.filter((pid: unknown): pid is string => typeof pid === 'string')
+      );
+      state.photos = state.photos.map((p) => {
+        const shouldHave = targetSet.has(p.id);
+        const has = p.galleryIds.includes(id);
+        if (shouldHave && !has) {
+          return { ...p, galleryIds: [...p.galleryIds, id] };
+        }
+        if (!shouldHave && has) {
+          return { ...p, galleryIds: p.galleryIds.filter((gid) => gid !== id) };
+        }
+        return p;
+      });
+    }
+    if (req.body?.coverPhotoId === null) {
+      gallery.coverPhotoId = null;
+    } else if (typeof req.body?.coverPhotoId === 'string') {
+      const exists = state.photos.some((p) => p.id === req.body.coverPhotoId);
+      gallery.coverPhotoId = exists ? req.body.coverPhotoId : null;
     }
     persistAndBroadcast('library:updated', publicState());
     res.json(gallery);

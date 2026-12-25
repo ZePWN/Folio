@@ -87,6 +87,8 @@ The slideshow launches edge-to-edge with no persistent chrome.
 | Toggle fullscreen | `F` |
 | Open management console | `M` or `S` |
 
+For wall displays, Home Assistant dashboards, or casted screens, append `?kiosk=1` (e.g., `http://<host>:3000/?kiosk=1`) to hide the subtle corner settings icon. You can still tap the canvas, use keyboard shortcuts, or open `/#/manage` from another device to manage your gallery.
+
 ---
 
 ## Configuration & Storage
