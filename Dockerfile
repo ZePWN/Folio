@@ -1,13 +1,28 @@
 # Multi-architecture Dockerfile for Folio (linux/amd64, linux/arm64, linux/arm/v7)
-FROM node:22-alpine AS builder
+# Build frontend & pure-JS server bundle natively on BUILDPLATFORM for speed and reliability
+FROM --platform=$BUILDPLATFORM node:22-alpine AS builder
 WORKDIR /app
 
-COPY package.json bun.lock* package-lock.json* ./
-RUN npm install --no-audit --no-fund
+COPY package.json ./
+RUN npm install --no-audit --no-fund --legacy-peer-deps
 
 COPY . .
 RUN npm run build
 RUN npx esbuild server.ts --bundle --platform=node --format=esm --packages=external --outfile=server.mjs
+
+# Install only the 6 pure-JS server runtime dependencies (no Vite/Tailwind/native binaries)
+RUN mkdir -p /app/runner-deps && node -e "\
+const fs = require('fs'); \
+const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8')); \
+const keep = ['adm-zip', 'dotenv', 'exifr', 'express', 'image-size', 'multer']; \
+const out = { \
+  name: 'folio-server', \
+  private: true, \
+  type: 'module', \
+  dependencies: Object.fromEntries(keep.map((k) => [k, pkg.dependencies[k]])) \
+}; \
+fs.writeFileSync('/app/runner-deps/package.json', JSON.stringify(out, null, 2));" \
+  && npm --prefix /app/runner-deps install --omit=dev --no-audit --no-fund
 
 FROM node:22-alpine AS runner
 WORKDIR /app
@@ -20,9 +35,8 @@ ENV NODE_ENV=production
 ENV PORT=3000
 ENV DATA_DIR=/data
 
-COPY package.json ./
-RUN npm install --omit=dev --no-audit --no-fund
-
+COPY --from=builder /app/runner-deps/package.json ./package.json
+COPY --from=builder /app/runner-deps/node_modules ./node_modules
 COPY --from=builder /app/dist ./dist
 COPY --from=builder /app/server.mjs ./server.mjs
 COPY --from=builder /app/src/assets ./src/assets
