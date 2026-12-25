@@ -52,6 +52,7 @@ export type PlaybackMode = 'shuffle_all' | 'gallery' | 'schedule';
 export type TransitionMode = 'single' | 'spread' | 'mixed';
 export type TransitionStyle = 'slide_fade' | 'crossfade' | 'drift';
 export type AspectRatioMode = 'relaxed' | 'balanced' | 'strict';
+export type VideoPlaybackMode = 'loop_until_swap' | 'play_once_and_swap';
 export type OverlayCorner = 'bottom-left' | 'bottom-right' | 'top-left' | 'top-right';
 export type MetadataField = 'title' | 'gallery' | 'camera' | 'exposure' | 'date';
 
@@ -68,6 +69,7 @@ export interface DisplaySettings {
   kenBurns: boolean;
   kenBurnsIntensity: number; // 0..100
   videoSoundEnabled: boolean;
+  videoPlaybackMode: VideoPlaybackMode;
   maxPanels: number;
   gutterPx: number;
   radiusPx: number;
@@ -153,6 +155,7 @@ export const DEFAULT_SETTINGS: DisplaySettings = {
   kenBurns: true,
   kenBurnsIntensity: 45,
   videoSoundEnabled: false,
+  videoPlaybackMode: 'loop_until_swap',
   maxPanels: 4,
   gutterPx: 8,
   radiusPx: 4,

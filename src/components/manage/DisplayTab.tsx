@@ -6,6 +6,7 @@ import type {
   RemoteCommandType,
   TransitionMode,
   TransitionStyle,
+  VideoPlaybackMode,
 } from '../../shared/types';
 
 interface DisplayTabProps {
@@ -92,6 +93,19 @@ export const DisplayTab: React.FC<DisplayTabProps> = ({
       id: 'strict',
       label: 'Strict',
       desc: 'Tight crop limits on portrait and landscape frames.',
+    },
+  ];
+
+  const videoPlaybackModes: Array<{ id: VideoPlaybackMode; label: string; desc: string }> = [
+    {
+      id: 'loop_until_swap',
+      label: 'Loop Until Swap',
+      desc: 'Loop shorter clips smoothly until the normal panel interval swaps them (up to 30s).',
+    },
+    {
+      id: 'play_once_and_swap',
+      label: 'Play Once & Swap',
+      desc: 'Play each clip through once (up to 30s), then swap automatically when it ends.',
     },
   ];
 
@@ -208,27 +222,15 @@ export const DisplayTab: React.FC<DisplayTabProps> = ({
             );
           })}
 
-          <div className="ml-auto flex flex-wrap items-center gap-x-6 gap-y-2">
-            <label className="inline-flex items-center gap-2.5 text-sm text-[#e4e4e7] cursor-pointer">
-              <input
-                type="checkbox"
-                checked={settings.kenBurns}
-                onChange={(e) => void onUpdateSettings({ kenBurns: e.target.checked })}
-                className="h-4 w-4 accent-[#e5a93b]"
-              />
-              <span>Ken Burns motion (one frame at a time)</span>
-            </label>
-
-            <label className="inline-flex items-center gap-2.5 text-sm text-[#e4e4e7] cursor-pointer">
-              <input
-                type="checkbox"
-                checked={settings.videoSoundEnabled ?? false}
-                onChange={(e) => void onUpdateSettings({ videoSoundEnabled: e.target.checked })}
-                className="h-4 w-4 accent-[#e5a93b]"
-              />
-              <span>Video sound (off by default)</span>
-            </label>
-          </div>
+          <label className="ml-auto inline-flex items-center gap-2.5 text-sm text-[#e4e4e7] cursor-pointer">
+            <input
+              type="checkbox"
+              checked={settings.kenBurns}
+              onChange={(e) => void onUpdateSettings({ kenBurns: e.target.checked })}
+              className="h-4 w-4 accent-[#e5a93b]"
+            />
+            <span>Ken Burns motion (one frame at a time)</span>
+          </label>
         </div>
 
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-8 pt-2">
@@ -274,6 +276,50 @@ export const DisplayTab: React.FC<DisplayTabProps> = ({
                 })
               }
             />
+          </div>
+        </div>
+
+        {/* Video Playback */}
+        <div className="space-y-4 pt-6 border-t border-[#1e1e22]">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h3 className="text-sm font-medium text-[#f4f4f5]">Video Playback</h3>
+              <p className="text-xs text-[#71717a] mt-0.5">
+                At most one video plays on screen at a time, capped at 30 seconds.
+              </p>
+            </div>
+            <label className="inline-flex items-center gap-2.5 text-sm text-[#e4e4e7] cursor-pointer shrink-0">
+              <input
+                type="checkbox"
+                checked={settings.videoSoundEnabled ?? false}
+                onChange={(e) => void onUpdateSettings({ videoSoundEnabled: e.target.checked })}
+                className="h-4 w-4 accent-[#e5a93b]"
+              />
+              <span>Video sound (off by default)</span>
+            </label>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            {videoPlaybackModes.map((m) => {
+              const active = (settings.videoPlaybackMode ?? 'loop_until_swap') === m.id;
+              return (
+                <button
+                  key={m.id}
+                  type="button"
+                  onClick={() => void onUpdateSettings({ videoPlaybackMode: m.id })}
+                  className={`text-left p-4 rounded-xl border transition-colors cursor-pointer ${
+                    active
+                      ? 'bg-[#e5a93b]/10 border-[#e5a93b]/70'
+                      : 'bg-[#111113] border-[#222226] hover:border-[#34343a]'
+                  }`}
+                >
+                  <span className={`text-sm font-medium ${active ? 'text-[#e5a93b]' : 'text-[#f4f4f5]'}`}>
+                    {m.label}
+                  </span>
+                  <p className="mt-1 text-xs text-[#a1a1aa]">{m.desc}</p>
+                </button>
+              );
+            })}
           </div>
         </div>
       </section>

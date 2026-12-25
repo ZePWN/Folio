@@ -92,9 +92,16 @@ const VideoSlideLayer: React.FC<{
   paused: boolean;
   exiting: boolean;
   videoSoundEnabled: boolean;
+  loopVideo: boolean;
+  onEnded: () => void;
   onError: () => void;
-}> = ({ photo, paused, exiting, videoSoundEnabled, onError }) => {
+}> = ({ photo, paused, exiting, videoSoundEnabled, loopVideo, onEnded, onError }) => {
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const endedTriggeredRef = useRef(false);
+
+  useEffect(() => {
+    endedTriggeredRef.current = false;
+  }, [photo.url, loopVideo]);
 
   useEffect(() => {
     const el = videoRef.current;
@@ -116,21 +123,33 @@ const VideoSlideLayer: React.FC<{
     }
   }, [paused, exiting, videoSoundEnabled, photo.url]);
 
+  const fireEndedOnce = () => {
+    if (exiting || paused || loopVideo || endedTriggeredRef.current) return;
+    endedTriggeredRef.current = true;
+    onEnded();
+  };
+
   return (
     <video
       ref={videoRef}
       src={photo.url}
       poster={photo.posterUrl}
       autoPlay
-      loop
+      loop={loopVideo}
       playsInline
       muted={!videoSoundEnabled}
       preload="auto"
       onError={onError}
+      onEnded={fireEndedOnce}
       onTimeUpdate={(e) => {
         const el = e.currentTarget;
         if (el.currentTime >= MAX_VIDEO_PLAYBACK_SEC) {
-          el.currentTime = 0;
+          if (loopVideo) {
+            el.currentTime = 0;
+          } else {
+            el.pause();
+            fireEndedOnce();
+          }
         }
       }}
       className="w-full h-full object-cover select-none"
@@ -149,6 +168,8 @@ const MosaicPanel: React.FC<{
   kenBurnsDurationSec: number;
   paused: boolean;
   videoSoundEnabled: boolean;
+  loopVideo: boolean;
+  onVideoEnded: (photoId: string) => void;
 }> = ({
   slot,
   gutterPx,
@@ -160,6 +181,8 @@ const MosaicPanel: React.FC<{
   kenBurnsDurationSec,
   paused,
   videoSoundEnabled,
+  loopVideo,
+  onVideoEnded,
 }) => {
   const [layers, setLayers] = useState<SlideLayer[]>([
     {
@@ -332,6 +355,8 @@ const MosaicPanel: React.FC<{
                   paused={paused}
                   exiting={layer.exiting}
                   videoSoundEnabled={videoSoundEnabled}
+                  loopVideo={loopVideo}
+                  onEnded={() => onVideoEnded(layer.photo.id)}
                   onError={() => {
                     setFailedIds((prev) => {
                       const next = new Set(prev);
@@ -665,17 +690,27 @@ export const SlideshowCanvas: React.FC<SlideshowCanvasProps> = ({
     [settings.transitionDurationMs, chooseNextKenBurnsIndex]
   );
 
+  const playOnceAndSwap =
+    (settings.videoPlaybackMode ?? 'loop_until_swap') === 'play_once_and_swap';
+
   const triggerSingleSwap = useCallback(
-    (allowDouble = true, forceIndex: number | null = null) => {
+    (allowDouble = true, forceIndex: number | null = null, manual = false) => {
       const prev = slotsRef.current;
       if (pool.length <= 1 || prev.length === 0) return;
 
       const videoIdx = prev.findIndex((s) => isVideoItem(s.photo));
+      const protectVideo = !manual && forceIndex === null && playOnceAndSwap && videoIdx >= 0;
+      if (protectVideo && prev.length === 1) {
+        // In Play Once & Swap mode, wait for onEnded (or the 30s cap) to swap a solo video
+        return;
+      }
+
       const videoElapsedMs =
         videoIdx >= 0 && videoShownAtRef.current
           ? Date.now() - videoShownAtRef.current.at
           : 0;
       const videoDueForSwap =
+        !protectVideo &&
         videoIdx >= 0 &&
         videoElapsedMs >= Math.min(29000, Math.max(settings.panelIntervalSec * 1000 - 300, 2500));
 
@@ -683,15 +718,21 @@ export const SlideshowCanvas: React.FC<SlideshowCanvasProps> = ({
       let primaryIdx: number;
       if (forceIndex !== null && forceIndex >= 0 && forceIndex < prev.length) {
         primaryIdx = forceIndex;
-      } else if (kenBurnsIndexRef.current !== null && kenBurnsIndexRef.current < prev.length) {
+      } else if (
+        kenBurnsIndexRef.current !== null &&
+        kenBurnsIndexRef.current < prev.length &&
+        (!protectVideo || kenBurnsIndexRef.current !== videoIdx)
+      ) {
         primaryIdx = kenBurnsIndexRef.current;
       } else if (videoDueForSwap) {
         primaryIdx = videoIdx;
       } else {
-        const freshSlots = prev
+        const eligibleSlots = prev
           .map((_, idx) => idx)
-          .filter((idx) => idx !== lastSwappedIdxRef.current);
-        const poolIdx = freshSlots.length > 0 ? freshSlots : prev.map((_, idx) => idx);
+          .filter((idx) => !protectVideo || idx !== videoIdx);
+        const freshSlots = eligibleSlots.filter((idx) => idx !== lastSwappedIdxRef.current);
+        const poolIdx = freshSlots.length > 0 ? freshSlots : eligibleSlots;
+        if (poolIdx.length === 0) return;
         primaryIdx = poolIdx[Math.floor(Math.random() * poolIdx.length)];
       }
       lastSwappedIdxRef.current = primaryIdx;
@@ -724,7 +765,7 @@ export const SlideshowCanvas: React.FC<SlideshowCanvasProps> = ({
       } else if (shouldDouble) {
         const otherCandidates = prev
           .map((_, idx) => idx)
-          .filter((idx) => idx !== primaryIdx);
+          .filter((idx) => idx !== primaryIdx && (!protectVideo || idx !== videoIdx));
         if (otherCandidates.length > 0) {
           const secondIdx =
             otherCandidates[Math.floor(Math.random() * otherCandidates.length)];
@@ -799,6 +840,7 @@ export const SlideshowCanvas: React.FC<SlideshowCanvasProps> = ({
     },
     [
       pool,
+      playOnceAndSwap,
       settings.panelIntervalSec,
       viewport.w,
       viewport.h,
@@ -806,6 +848,23 @@ export const SlideshowCanvas: React.FC<SlideshowCanvasProps> = ({
       chooseNextKenBurnsIndex,
       aspectOptions,
     ]
+  );
+
+  const handleVideoEnded = useCallback(
+    (photoId: string) => {
+      if (settings.paused || pool.length <= 1 || !playOnceAndSwap) return;
+      if (settings.transitionMode === 'spread') {
+        triggerNewSpread(true);
+        return;
+      }
+      const idx = slotsRef.current.findIndex(
+        (s) => s.photo.id === photoId && isVideoItem(s.photo)
+      );
+      if (idx >= 0) {
+        triggerSingleSwap(false, idx);
+      }
+    },
+    [settings.paused, settings.transitionMode, pool.length, playOnceAndSwap, triggerNewSpread, triggerSingleSwap]
   );
 
   // Build initial spread or rebuild when library/maxPanels/active gallery changes
@@ -885,7 +944,12 @@ export const SlideshowCanvas: React.FC<SlideshowCanvasProps> = ({
         : settings.panelIntervalSec * 1000;
 
     const id = window.setInterval(() => {
+      const hasPlayingOnceVideo =
+        playOnceAndSwap && slotsRef.current.some((s) => isVideoItem(s.photo));
+
       if (settings.transitionMode === 'spread') {
+        // In Play Once & Swap mode, let the active video finish once before rotating the spread
+        if (hasPlayingOnceVideo) return;
         triggerNewSpread(true);
         return;
       }
@@ -896,7 +960,11 @@ export const SlideshowCanvas: React.FC<SlideshowCanvasProps> = ({
         Math.round(settings.spreadIntervalSec / Math.max(settings.panelIntervalSec, 3))
       );
 
-      if (settings.transitionMode === 'mixed' && swapCountRef.current >= swapsBeforeSpread) {
+      if (
+        settings.transitionMode === 'mixed' &&
+        swapCountRef.current >= swapsBeforeSpread &&
+        !hasPlayingOnceVideo
+      ) {
         triggerNewSpread(true);
         return;
       }
@@ -906,7 +974,7 @@ export const SlideshowCanvas: React.FC<SlideshowCanvasProps> = ({
       // If a frame just completed its Ken Burns glide, always swap or retire it cleanly (zero snap-back)
       if (activeKb !== null) {
         lastBeatWasStillRef.current = false;
-        if (slots.length >= 3 && Math.random() < 0.22) {
+        if (!hasPlayingOnceVideo && slots.length >= 3 && Math.random() < 0.22) {
           const merged = triggerMergeFrame(activeKb);
           if (!merged) triggerSingleSwap(true);
         } else {
@@ -939,7 +1007,7 @@ export const SlideshowCanvas: React.FC<SlideshowCanvasProps> = ({
       if (slots.length < effectiveMax && pool.length > slots.length && roll < 0.55) {
         const splitOk = triggerSplitFrame(true);
         if (!splitOk) triggerSingleSwap(true);
-      } else if (slots.length >= 3 && roll < 0.72) {
+      } else if (!hasPlayingOnceVideo && slots.length >= 3 && roll < 0.72) {
         const merged = triggerMergeFrame(null);
         if (!merged) triggerSingleSwap(true);
       } else {
@@ -955,6 +1023,7 @@ export const SlideshowCanvas: React.FC<SlideshowCanvasProps> = ({
     settings.panelIntervalSec,
     settings.spreadIntervalSec,
     settings.maxPanels,
+    playOnceAndSwap,
     pool.length,
     maxDistinctMedia,
     slots.length,
@@ -972,13 +1041,15 @@ export const SlideshowCanvas: React.FC<SlideshowCanvasProps> = ({
     if (lastCommand.command === 'next_spread') {
       triggerNewSpread(true);
     } else if (lastCommand.command === 'swap_panel') {
-      triggerSingleSwap();
+      triggerSingleSwap(true, null, true);
     } else if (lastCommand.command === 'reload') {
       window.location.reload();
     }
   }, [lastCommand, triggerNewSpread, triggerSingleSwap]);
 
   const suppressMoveUntilRef = useRef<number>(0);
+  const suppressClickUntilRef = useRef<number>(0);
+  const touchStartRef = useRef<{ x: number; y: number; at: number } | null>(null);
 
   const hideHud = useCallback(() => {
     if (hudTimerRef.current) {
@@ -998,6 +1069,67 @@ export const SlideshowCanvas: React.FC<SlideshowCanvasProps> = ({
     }, 3200);
   }, [galleryMenuOpen]);
 
+  const handleTouchStart = useCallback(
+    (e: React.TouchEvent<HTMLDivElement>) => {
+      if (photos.length === 0 || galleryMenuOpen || e.touches.length !== 1) {
+        touchStartRef.current = null;
+        return;
+      }
+      if (
+        e.target instanceof Element &&
+        e.target.closest('button, a, input, select, [data-no-gesture="true"]')
+      ) {
+        touchStartRef.current = null;
+        return;
+      }
+      const touch = e.touches[0];
+      touchStartRef.current = { x: touch.clientX, y: touch.clientY, at: Date.now() };
+    },
+    [photos.length, galleryMenuOpen]
+  );
+
+  const handleTouchMove = useCallback((e: React.TouchEvent<HTMLDivElement>) => {
+    if (e.touches.length !== 1) {
+      touchStartRef.current = null;
+    }
+  }, []);
+
+  const handleTouchEnd = useCallback(
+    (e: React.TouchEvent<HTMLDivElement>) => {
+      const start = touchStartRef.current;
+      touchStartRef.current = null;
+      if (!start || e.changedTouches.length === 0) return;
+
+      const elapsed = Date.now() - start.at;
+      if (elapsed > 850) return;
+
+      const touch = e.changedTouches[0];
+      const dx = touch.clientX - start.x;
+      const dy = touch.clientY - start.y;
+      const absX = Math.abs(dx);
+      const absY = Math.abs(dy);
+      const minDistance = 48;
+
+      // Swipe right -> Next magazine spread
+      if (dx >= minDistance && absX > absY * 1.25) {
+        suppressClickUntilRef.current = Date.now() + 400;
+        triggerNewSpread(true);
+        return;
+      }
+
+      // Swipe up -> Swap a single panel
+      if (dy <= -minDistance && absY > absX * 1.25) {
+        suppressClickUntilRef.current = Date.now() + 400;
+        triggerSingleSwap(true, null, true);
+      }
+    },
+    [triggerNewSpread, triggerSingleSwap]
+  );
+
+  const handleTouchCancel = useCallback(() => {
+    touchStartRef.current = null;
+  }, []);
+
   useEffect(() => {
     const onMove = (e: PointerEvent) => {
       if (e.pointerType === 'touch') return;
@@ -1014,7 +1146,7 @@ export const SlideshowCanvas: React.FC<SlideshowCanvasProps> = ({
         triggerNewSpread(true);
         showHudTemporarily();
       } else if (e.key === 'ArrowLeft') {
-        triggerSingleSwap();
+        triggerSingleSwap(true, null, true);
         showHudTemporarily();
       } else if (e.key === 'Escape') {
         hideHud();
@@ -1051,8 +1183,13 @@ export const SlideshowCanvas: React.FC<SlideshowCanvasProps> = ({
 
   return (
     <div
-      className="fixed inset-0 w-screen h-screen overflow-hidden bg-[#050505]"
+      className="fixed inset-0 w-screen h-screen overflow-hidden bg-[#050505] touch-none"
+      onTouchStart={handleTouchStart}
+      onTouchMove={handleTouchMove}
+      onTouchEnd={handleTouchEnd}
+      onTouchCancel={handleTouchCancel}
       onClick={() => {
+        if (Date.now() < suppressClickUntilRef.current) return;
         if (galleryMenuOpen) {
           setGalleryMenuOpen(false);
         } else if (hudVisible) {
@@ -1155,6 +1292,8 @@ export const SlideshowCanvas: React.FC<SlideshowCanvasProps> = ({
                 }
                 paused={settings.paused}
                 videoSoundEnabled={settings.videoSoundEnabled ?? false}
+                loopVideo={!playOnceAndSwap || pool.length <= 1}
+                onVideoEnded={handleVideoEnded}
               />
             ))}
           </div>
@@ -1182,6 +1321,7 @@ export const SlideshowCanvas: React.FC<SlideshowCanvasProps> = ({
 
       {/* Auto-hiding minimalist control HUD */}
       <div
+        data-no-gesture="true"
         onClick={(e) => e.stopPropagation()}
         className={`fixed bottom-7 left-1/2 -translate-x-1/2 z-30 transition-all duration-300 ${
           hudVisible || galleryMenuOpen
@@ -1191,7 +1331,7 @@ export const SlideshowCanvas: React.FC<SlideshowCanvasProps> = ({
       >
         {/* Quick gallery picker popover */}
         {galleryMenuOpen && (
-          <div className="mb-2.5 w-64 rounded-xl bg-[#111113]/95 backdrop-blur-md border border-[#262629] p-1.5 shadow-2xl">
+          <div className="mb-2.5 w-64 max-h-[60vh] overflow-y-auto touch-pan-y rounded-xl bg-[#111113]/95 backdrop-blur-md border border-[#262629] p-1.5 shadow-2xl">
             <button
               onClick={() => {
                 onSelectGallery(null);
@@ -1242,7 +1382,7 @@ export const SlideshowCanvas: React.FC<SlideshowCanvasProps> = ({
           </button>
 
           <button
-            onClick={() => triggerSingleSwap()}
+            onClick={() => triggerSingleSwap(true, null, true)}
             title="Swap one panel (Left Arrow)"
             className="h-9 px-3 inline-flex items-center gap-1.5 rounded-full text-xs text-[#e4e4e7] hover:bg-white/10 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
           >

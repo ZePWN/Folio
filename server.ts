@@ -27,6 +27,7 @@ import type {
   ScheduleRule,
   TransitionMode,
   TransitionStyle,
+  VideoPlaybackMode,
   WeatherData,
 } from './src/shared/types.ts';
 
@@ -831,6 +832,7 @@ function sanitizeSettingsPatch(patch: Record<string, unknown>, current: DisplayS
   const transitionModes = new Set<TransitionMode>(['single', 'spread', 'mixed']);
   const transitionStyles = new Set<TransitionStyle>(['slide_fade', 'crossfade', 'drift']);
   const aspectModes = new Set<AspectRatioMode>(['relaxed', 'balanced', 'strict']);
+  const videoPlaybackModes = new Set<VideoPlaybackMode>(['loop_until_swap', 'play_once_and_swap']);
   const corners = new Set<OverlayCorner>(['bottom-left', 'bottom-right', 'top-left', 'top-right']);
   const metaFields = new Set<MetadataField>(['title', 'gallery', 'camera', 'exposure', 'date']);
 
@@ -864,6 +866,12 @@ function sanitizeSettingsPatch(patch: Record<string, unknown>, current: DisplayS
   }
   if (typeof patch.videoSoundEnabled === 'boolean') {
     next.videoSoundEnabled = patch.videoSoundEnabled;
+  }
+  if (
+    typeof patch.videoPlaybackMode === 'string' &&
+    videoPlaybackModes.has(patch.videoPlaybackMode as VideoPlaybackMode)
+  ) {
+    next.videoPlaybackMode = patch.videoPlaybackMode as VideoPlaybackMode;
   }
   if (patch.maxPanels !== undefined) {
     next.maxPanels = Math.round(clampNum(patch.maxPanels, 1, 5, current.maxPanels));
