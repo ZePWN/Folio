@@ -1,2 +1,7 @@
+configuration:
+  google_client_id:
+    name: Google OAuth Client ID (Optional)
+    description: >-
+      Optional Google Cloud OAuth 2.0 Web Client ID (ends with .apps.googleusercontent.com) to enable read-only Google Drive photo and video imports.
 network:
   3000/tcp: Direct HTTP port for wall displays, kiosk browsers, and remote management

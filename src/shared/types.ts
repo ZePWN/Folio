@@ -54,6 +54,15 @@ export type TransitionStyle = 'slide_fade' | 'crossfade' | 'drift';
 export type AspectRatioMode = 'relaxed' | 'balanced' | 'strict';
 export type VideoPlaybackMode = 'loop_until_swap' | 'play_once_and_swap';
 export type OverlayCorner = 'bottom-left' | 'bottom-right' | 'top-left' | 'top-right';
+export type MetadataPosition =
+  | 'top-left'
+  | 'top-center'
+  | 'top-right'
+  | 'bottom-left'
+  | 'bottom-center'
+  | 'bottom-right';
+export type MetadataStyle = 'hairline' | 'editorial' | 'technical' | 'minimal_caps';
+export type MetadataLayout = 'inline' | 'stacked';
 export type MetadataField = 'title' | 'gallery' | 'camera' | 'exposure' | 'date';
 
 export interface DisplaySettings {
@@ -90,9 +99,11 @@ export interface DisplaySettings {
   weatherLon: number;
   weatherPosition: OverlayCorner;
 
-  // Photo metadata & EXIF overlay
+  // Photo metadata & EXIF overlay (displayed per image)
   showMetadata: boolean;
-  metadataPosition: OverlayCorner;
+  metadataPosition: MetadataPosition;
+  metadataStyle: MetadataStyle;
+  metadataLayout: MetadataLayout;
   metadataFields: MetadataField[];
   showCornerSettings: boolean;
 
@@ -176,6 +187,8 @@ export const DEFAULT_SETTINGS: DisplaySettings = {
 
   showMetadata: true,
   metadataPosition: 'top-left',
+  metadataStyle: 'hairline',
+  metadataLayout: 'inline',
   metadataFields: ['title', 'gallery', 'exposure'],
   showCornerSettings: true,
 

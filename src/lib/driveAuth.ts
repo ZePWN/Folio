@@ -1,37 +1,46 @@
-import { initializeApp, getApps } from 'firebase/app';
-import type { FirebaseOptions } from 'firebase/app';
-import {
-  getAuth,
-  GoogleAuthProvider,
-  onAuthStateChanged,
-  signInWithPopup,
-} from 'firebase/auth';
-import type { Auth, User } from 'firebase/auth';
+const DRIVE_SCOPE = 'https://www.googleapis.com/auth/drive.readonly';
+const GIS_SCRIPT_URL = 'https://accounts.google.com/gsi/client';
 
-const SCOPES = ['https://www.googleapis.com/auth/drive.readonly'];
-
-// Optional config load: succeeds cleanly in CI/Docker builds when firebase-applet-config.json is omitted
-const configModules = import.meta.glob<{ default: FirebaseOptions }>(
-  '../../firebase-applet-config.json',
-  { eager: true }
-);
-const firebaseConfig = Object.values(configModules)[0]?.default ?? null;
-
-let auth: Auth | null = null;
-if (firebaseConfig && firebaseConfig.apiKey) {
-  const app = getApps().length > 0 ? getApps()[0] : initializeApp(firebaseConfig);
-  auth = getAuth(app);
+interface GisTokenResponse {
+  access_token?: string;
+  expires_in?: number;
+  error?: string;
+  error_description?: string;
 }
 
-export const isDriveConfigured = Boolean(auth);
-
-const provider = new GoogleAuthProvider();
-for (const scope of SCOPES) {
-  provider.addScope(scope);
+interface GisErrorResponse {
+  type?: string;
+  message?: string;
 }
 
-let isSigningIn = false;
-let cachedAccessToken: string | null = null;
+interface GisTokenClient {
+  requestAccessToken: (overrideConfig?: { prompt?: string }) => void;
+}
+
+interface GoogleAccountsOAuth2 {
+  initTokenClient: (config: {
+    client_id: string;
+    scope: string;
+    callback: (response: GisTokenResponse) => void;
+    error_callback?: (error: GisErrorResponse) => void;
+  }) => GisTokenClient;
+  revoke: (accessToken: string, done?: () => void) => void;
+}
+
+declare global {
+  interface Window {
+    google?: {
+      accounts?: {
+        oauth2?: GoogleAccountsOAuth2;
+      };
+    };
+  }
+}
+
+export interface DriveUser {
+  displayName: string;
+  email: string;
+}
 
 export interface DriveFile {
   id: string;
@@ -44,72 +53,176 @@ export interface DriveFile {
     width?: number;
     height?: number;
   };
+  videoMediaMetadata?: {
+    width?: number;
+    height?: number;
+    durationMillis?: string;
+  };
 }
 
-export const initDriveAuth = (
-  onAuthSuccess?: (user: User, token: string) => void,
-  onAuthFailure?: () => void
-) => {
-  if (!auth) {
-    cachedAccessToken = null;
-    onAuthFailure?.();
-    return () => {};
+let gisLoadPromise: Promise<GoogleAccountsOAuth2> | null = null;
+let cachedAccessToken: string | null = null;
+let cachedTokenExpiresAt = 0;
+let cachedUser: DriveUser | null = null;
+
+function loadGisOAuth2(): Promise<GoogleAccountsOAuth2> {
+  if (typeof window === 'undefined') {
+    return Promise.reject(new Error('Google Sign-In is only available in a browser.'));
   }
-  return onAuthStateChanged(auth, (user: User | null) => {
-    if (user) {
-      if (cachedAccessToken) {
-        onAuthSuccess?.(user, cachedAccessToken);
-      } else if (!isSigningIn) {
-        cachedAccessToken = null;
-        onAuthFailure?.();
+  const existing = window.google?.accounts?.oauth2;
+  if (existing) return Promise.resolve(existing);
+
+  if (gisLoadPromise) return gisLoadPromise;
+
+  gisLoadPromise = new Promise<GoogleAccountsOAuth2>((resolve, reject) => {
+    const script = document.createElement('script');
+    script.src = GIS_SCRIPT_URL;
+    script.async = true;
+    script.defer = true;
+
+    const timeout = window.setTimeout(() => {
+      gisLoadPromise = null;
+      reject(new Error('Timed out loading Google Sign-In. Check your internet connection.'));
+    }, 12000);
+
+    script.onload = () => {
+      window.clearTimeout(timeout);
+      const oauth2 = window.google?.accounts?.oauth2;
+      if (oauth2) {
+        resolve(oauth2);
+      } else {
+        gisLoadPromise = null;
+        reject(new Error('Google Identity Services loaded but OAuth2 client is unavailable.'));
       }
-    } else {
-      cachedAccessToken = null;
-      onAuthFailure?.();
-    }
+    };
+
+    script.onerror = () => {
+      window.clearTimeout(timeout);
+      gisLoadPromise = null;
+      reject(new Error('Failed to load Google Sign-In script.'));
+    };
+
+    document.head.appendChild(script);
   });
-};
 
-export const signInWithGoogleDrive = async (): Promise<{
-  user: User;
-  accessToken: string;
-}> => {
-  if (!auth) {
-    throw new Error('Google Drive sign-in is not configured on this host.');
-  }
-  isSigningIn = true;
+  return gisLoadPromise;
+}
+
+async function fetchDriveUserProfile(token: string): Promise<DriveUser> {
   try {
-    const result = await signInWithPopup(auth, provider);
-    const credential = GoogleAuthProvider.credentialFromResult(result);
-    if (!credential?.accessToken) {
-      throw new Error('Could not obtain Google Drive access token.');
+    const res = await fetch(
+      'https://www.googleapis.com/drive/v3/about?fields=user(displayName,emailAddress)',
+      {
+        headers: { Authorization: `Bearer ${token}` },
+      }
+    );
+    if (res.ok) {
+      const data = (await res.json()) as {
+        user?: { displayName?: string; emailAddress?: string };
+      };
+      if (data.user?.emailAddress || data.user?.displayName) {
+        return {
+          displayName: data.user.displayName || data.user.emailAddress || 'Google Drive User',
+          email: data.user.emailAddress || '',
+        };
+      }
     }
-    cachedAccessToken = credential.accessToken;
-    return { user: result.user, accessToken: cachedAccessToken };
-  } finally {
-    isSigningIn = false;
+  } catch {
+    // Fallback to generic label if profile lookup fails
   }
-};
+  return { displayName: 'Google Drive Connected', email: '' };
+}
 
-export const getDriveAccessToken = (): string | null => cachedAccessToken;
-
-export const signOutGoogleDrive = async (): Promise<void> => {
-  if (auth) {
-    await auth.signOut();
+export function getCachedDriveSession(): { user: DriveUser; accessToken: string } | null {
+  if (!cachedAccessToken || !cachedUser) return null;
+  if (Date.now() >= cachedTokenExpiresAt) {
+    cachedAccessToken = null;
+    cachedUser = null;
+    return null;
   }
+  return { user: cachedUser, accessToken: cachedAccessToken };
+}
+
+export async function signInWithGoogleDrive(clientId: string): Promise<{
+  user: DriveUser;
+  accessToken: string;
+}> {
+  const oauth2 = await loadGisOAuth2();
+
+  const tokenResponse = await new Promise<GisTokenResponse>((resolve, reject) => {
+    const client = oauth2.initTokenClient({
+      client_id: clientId,
+      scope: DRIVE_SCOPE,
+      callback: (response) => {
+        if (response.error) {
+          reject(new Error(response.error_description || response.error));
+          return;
+        }
+        if (!response.access_token) {
+          reject(new Error('Google did not return an access token.'));
+          return;
+        }
+        resolve(response);
+      },
+      error_callback: (err) => {
+        if (err.type === 'popup_closed') {
+          reject(new Error('Sign-in popup was closed before completing.'));
+        } else if (err.type === 'popup_failed_to_open') {
+          reject(new Error('Sign-in popup was blocked by the browser. Allow pop-ups and try again.'));
+        } else {
+          reject(new Error(err.message || 'Google sign-in failed.'));
+        }
+      },
+    });
+    client.requestAccessToken({ prompt: '' });
+  });
+
+  const accessToken = tokenResponse.access_token!;
+  const expiresInSec =
+    typeof tokenResponse.expires_in === 'number' && tokenResponse.expires_in > 60
+      ? tokenResponse.expires_in
+      : 3500;
+  const user = await fetchDriveUserProfile(accessToken);
+
+  cachedAccessToken = accessToken;
+  cachedTokenExpiresAt = Date.now() + (expiresInSec - 60) * 1000;
+  cachedUser = user;
+
+  return { user, accessToken };
+}
+
+export async function signOutGoogleDrive(): Promise<void> {
+  const tokenToRevoke = cachedAccessToken;
   cachedAccessToken = null;
-};
+  cachedTokenExpiresAt = 0;
+  cachedUser = null;
+
+  if (tokenToRevoke && typeof window !== 'undefined' && window.google?.accounts?.oauth2) {
+    await new Promise<void>((resolve) => {
+      window.google?.accounts?.oauth2?.revoke(tokenToRevoke, () => resolve());
+      window.setTimeout(resolve, 1500);
+    });
+  }
+}
+
+export function isDriveVideo(file: DriveFile): boolean {
+  return file.mimeType.startsWith('video/');
+}
 
 export async function listDriveFolderContents(
   token: string,
   folderId: string = 'root'
-): Promise<{ folders: DriveFile[]; images: DriveFile[] }> {
+): Promise<{ folders: DriveFile[]; media: DriveFile[] }> {
   const safeFolder = folderId.replace(/[^a-zA-Z0-9_-]/g, '');
   const q = encodeURIComponent(
-    `'${safeFolder || 'root'}' in parents and trashed = false and (mimeType = 'application/vnd.google-apps.folder' or mimeType contains 'image/')`
+    `'${safeFolder || 'root'}' in parents and trashed = false and (` +
+      `mimeType = 'application/vnd.google-apps.folder' or ` +
+      `mimeType contains 'image/' or ` +
+      `mimeType = 'video/mp4' or mimeType = 'video/quicktime' or mimeType = 'video/webm' or mimeType = 'video/x-m4v'` +
+      `)`
   );
   const fields = encodeURIComponent(
-    'files(id,name,mimeType,size,thumbnailLink,modifiedTime,imageMediaMetadata(width,height))'
+    'files(id,name,mimeType,size,thumbnailLink,modifiedTime,imageMediaMetadata(width,height),videoMediaMetadata(width,height,durationMillis))'
   );
   const res = await fetch(
     `https://www.googleapis.com/drive/v3/files?q=${q}&fields=${fields}&pageSize=100&orderBy=folder,name`,
@@ -119,6 +232,7 @@ export async function listDriveFolderContents(
   );
   if (res.status === 401) {
     cachedAccessToken = null;
+    cachedUser = null;
     throw new Error('UNAUTHORIZED');
   }
   if (!res.ok) {
@@ -128,11 +242,13 @@ export async function listDriveFolderContents(
   const files = data.files || [];
   return {
     folders: files.filter((f) => f.mimeType === 'application/vnd.google-apps.folder'),
-    images: files.filter((f) => f.mimeType.startsWith('image/')),
+    media: files.filter(
+      (f) => f.mimeType.startsWith('image/') || f.mimeType.startsWith('video/')
+    ),
   };
 }
 
-export async function downloadDriveImageAsFile(
+export async function downloadDriveMediaAsFile(
   token: string,
   driveFile: DriveFile
 ): Promise<File> {
@@ -142,6 +258,7 @@ export async function downloadDriveImageAsFile(
   });
   if (res.status === 401) {
     cachedAccessToken = null;
+    cachedUser = null;
     throw new Error('UNAUTHORIZED');
   }
   if (!res.ok) {
@@ -154,8 +271,14 @@ export async function downloadDriveImageAsFile(
     'image/webp': '.webp',
     'image/gif': '.gif',
     'image/avif': '.avif',
+    'video/mp4': '.mp4',
+    'video/quicktime': '.mov',
+    'video/webm': '.webm',
+    'video/x-m4v': '.m4v',
   };
-  const hasExt = /\.(jpe?g|png|webp|gif|avif)$/i.test(driveFile.name);
-  const filename = hasExt ? driveFile.name : `${driveFile.name}${extFromMime[driveFile.mimeType] || '.jpg'}`;
+  const hasExt = /\.(jpe?g|png|webp|gif|avif|mp4|mov|webm|m4v)$/i.test(driveFile.name);
+  const filename = hasExt
+    ? driveFile.name
+    : `${driveFile.name}${extFromMime[driveFile.mimeType] || '.jpg'}`;
   return new File([blob], filename, { type: driveFile.mimeType || blob.type || 'image/jpeg' });
 }

@@ -51,6 +51,9 @@ async function jsonRequest<T>(url: string, init?: RequestInit): Promise<T> {
 export const api = {
   getState: async () => normalizeAppState(await jsonRequest<AppState>('/api/state')),
 
+  getDriveConfig: () =>
+    jsonRequest<{ configured: boolean; clientId: string | null }>('/api/drive-config'),
+
   updateSettings: (patch: Partial<DisplaySettings>) =>
     jsonRequest<{ settings: DisplaySettings; version: number }>('/api/settings', {
       method: 'PATCH',

@@ -31,7 +31,7 @@ RUN apk add --no-cache ffmpeg
 
 LABEL org.opencontainers.image.source="https://github.com/ZePWN/Folio"
 LABEL org.opencontainers.image.description="Minimalist magazine-style digital art gallery and screensaver"
-LABEL org.opencontainers.image.licenses="Apache-2.0"
+LABEL org.opencontainers.image.licenses="GPL-3.0-or-later"
 
 ENV NODE_ENV=production
 ENV PORT=3000

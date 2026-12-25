@@ -1,5 +1,4 @@
 import React, { useEffect, useState } from 'react';
-import type { User } from 'firebase/auth';
 import {
   Check,
   ChevronRight,
@@ -7,18 +6,19 @@ import {
   Download,
   Folder,
   LogOut,
+  Play,
   RefreshCw,
 } from 'lucide-react';
 import { api } from '../../lib/api';
 import {
-  downloadDriveImageAsFile,
-  initDriveAuth,
-  isDriveConfigured,
+  downloadDriveMediaAsFile,
+  getCachedDriveSession,
+  isDriveVideo,
   listDriveFolderContents,
   signInWithGoogleDrive,
   signOutGoogleDrive,
 } from '../../lib/driveAuth';
-import type { DriveFile } from '../../lib/driveAuth';
+import type { DriveFile, DriveUser } from '../../lib/driveAuth';
 import type { Gallery } from '../../shared/types';
 
 interface DriveAndSystemTabProps {
@@ -37,6 +37,8 @@ const DOCKER_COMPOSE_SNIPPET = `services:
     environment:
       - NODE_ENV=production
       - DATA_DIR=/data
+      # Optional: Google Cloud OAuth 2.0 Web Client ID for Drive imports
+      # - GOOGLE_CLIENT_ID=your-id.apps.googleusercontent.com
     volumes:
       - ./folio-data:/data`;
 
@@ -49,9 +51,10 @@ export const DriveAndSystemTab: React.FC<DriveAndSystemTabProps> = ({
   onRefresh,
   onToast,
 }) => {
-  const [driveUser, setDriveUser] = useState<User | null>(null);
+  const [driveClientId, setDriveClientId] = useState<string | null>(null);
+  const [configLoading, setConfigLoading] = useState(true);
+  const [driveUser, setDriveUser] = useState<DriveUser | null>(null);
   const [token, setToken] = useState<string | null>(null);
-  const [authLoading, setAuthLoading] = useState(true);
   const [signingIn, setSigningIn] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
 
@@ -59,7 +62,7 @@ export const DriveAndSystemTab: React.FC<DriveAndSystemTabProps> = ({
     { id: 'root', name: 'My Drive' },
   ]);
   const [folders, setFolders] = useState<DriveFile[]>([]);
-  const [images, setImages] = useState<DriveFile[]>([]);
+  const [media, setMedia] = useState<DriveFile[]>([]);
   const [loadingFolder, setLoadingFolder] = useState(false);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
   const [targetGalleryId, setTargetGalleryId] = useState<string>('');
@@ -67,20 +70,32 @@ export const DriveAndSystemTab: React.FC<DriveAndSystemTabProps> = ({
   const [importProgress, setImportProgress] = useState<{ done: number; total: number } | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
+  const currentOrigin = typeof window !== 'undefined' ? window.location.origin : '';
+
   useEffect(() => {
-    const unsubscribe = initDriveAuth(
-      (user, accessToken) => {
-        setDriveUser(user);
-        setToken(accessToken);
-        setAuthLoading(false);
-      },
-      () => {
-        setDriveUser(null);
-        setToken(null);
-        setAuthLoading(false);
+    let active = true;
+    const loadConfig = async () => {
+      try {
+        const cfg = await api.getDriveConfig();
+        if (!active) return;
+        setDriveClientId(cfg.configured ? cfg.clientId : null);
+        if (cfg.configured) {
+          const cached = getCachedDriveSession();
+          if (cached) {
+            setDriveUser(cached.user);
+            setToken(cached.accessToken);
+          }
+        }
+      } catch {
+        if (active) setDriveClientId(null);
+      } finally {
+        if (active) setConfigLoading(false);
       }
-    );
-    return unsubscribe;
+    };
+    void loadConfig();
+    return () => {
+      active = false;
+    };
   }, []);
 
   const currentFolder = breadcrumbs[breadcrumbs.length - 1];
@@ -92,7 +107,7 @@ export const DriveAndSystemTab: React.FC<DriveAndSystemTabProps> = ({
     try {
       const content = await listDriveFolderContents(activeToken, folderId);
       setFolders(content.folders);
-      setImages(content.images);
+      setMedia(content.media);
     } catch (err) {
       if (err instanceof Error && err.message === 'UNAUTHORIZED') {
         setToken(null);
@@ -114,15 +129,20 @@ export const DriveAndSystemTab: React.FC<DriveAndSystemTabProps> = ({
   }, [token, currentFolder?.id]);
 
   const handleSignIn = async () => {
+    if (!driveClientId) return;
     setSigningIn(true);
     setAuthError(null);
     try {
-      const result = await signInWithGoogleDrive();
+      const result = await signInWithGoogleDrive(driveClientId);
       setDriveUser(result.user);
       setToken(result.accessToken);
       setBreadcrumbs([{ id: 'root', name: 'My Drive' }]);
-    } catch {
-      setAuthError('Sign-in was cancelled or blocked. Allow pop-ups and try again.');
+    } catch (err) {
+      setAuthError(
+        err instanceof Error
+          ? err.message
+          : 'Sign-in was cancelled or blocked. Allow pop-ups and try again.'
+      );
     } finally {
       setSigningIn(false);
     }
@@ -133,11 +153,11 @@ export const DriveAndSystemTab: React.FC<DriveAndSystemTabProps> = ({
     setDriveUser(null);
     setToken(null);
     setFolders([]);
-    setImages([]);
+    setMedia([]);
     setSelectedIds(new Set());
   };
 
-  const toggleImage = (id: string) => {
+  const toggleItem = (id: string) => {
     setSelectedIds((prev) => {
       const next = new Set(prev);
       if (next.has(id)) next.delete(id);
@@ -148,23 +168,29 @@ export const DriveAndSystemTab: React.FC<DriveAndSystemTabProps> = ({
 
   const importSelected = async () => {
     if (!token || selectedIds.size === 0) return;
-    const toImport = images.filter((img) => selectedIds.has(img.id));
+    const toImport = media.filter((item) => selectedIds.has(item.id));
     setImporting(true);
     setImportProgress({ done: 0, total: toImport.length });
     const galleryIds = targetGalleryId ? [targetGalleryId] : [];
     let totalAdded = 0;
+    let totalTrimmed = 0;
 
     try {
       for (let i = 0; i < toImport.length; i += 1) {
-        const file = await downloadDriveImageAsFile(token, toImport[i]);
+        const file = await downloadDriveMediaAsFile(token, toImport[i]);
         const res = await api.uploadFiles([file], galleryIds, 'drive');
         totalAdded += res.addedCount;
+        totalTrimmed += res.trimmedCount || 0;
         setImportProgress({ done: i + 1, total: toImport.length });
       }
       await onRefresh();
       setSelectedIds(new Set());
+      const trimNote =
+        totalTrimmed > 0
+          ? ` (${totalTrimmed} video${totalTrimmed === 1 ? '' : 's'} trimmed to 30s)`
+          : '';
       onToast(
-        `Imported ${totalAdded} photo${totalAdded === 1 ? '' : 's'} from Google Drive into your local library.`
+        `Imported ${totalAdded} item${totalAdded === 1 ? '' : 's'} from Google Drive into your local library${trimNote}.`
       );
     } catch (err) {
       if (err instanceof Error && err.message === 'UNAUTHORIZED') {
@@ -200,13 +226,13 @@ export const DriveAndSystemTab: React.FC<DriveAndSystemTabProps> = ({
               Google Drive
             </h2>
             <p className="text-sm text-[#a1a1aa] mt-0.5">
-              Optional read-only link to browse Drive folders and save photos locally so screens keep running offline.
+              Optional read-only link to browse Drive folders and save photos or videos locally so screens keep running offline.
             </p>
           </div>
           {driveUser && token && (
             <div className="flex items-center gap-3 shrink-0">
               <span className="text-xs text-[#a1a1aa] truncate max-w-[200px]">
-                {driveUser.email}
+                {driveUser.email || driveUser.displayName}
               </span>
               <button
                 type="button"
@@ -226,18 +252,56 @@ export const DriveAndSystemTab: React.FC<DriveAndSystemTabProps> = ({
           </div>
         )}
 
-        {!isDriveConfigured ? (
-          <div className="rounded-xl border border-[#222226] bg-[#111113] p-6 space-y-1.5">
-            <h3 className="text-sm font-medium text-[#f4f4f5]">
-              Google Drive OAuth is not configured on this build
-            </h3>
-            <p className="text-xs text-[#a1a1aa] leading-relaxed max-w-xl">
-              Google Drive import is optional and requires a local Firebase/OAuth config file. You can continue uploading photos, videos, and ZIP archives directly in the Galleries tab.
-            </p>
-          </div>
-        ) : authLoading ? (
+        {configLoading ? (
           <div className="rounded-xl border border-[#222226] bg-[#111113] p-8 text-sm text-[#71717a]">
-            Checking Google Drive connection...
+            Checking Google Drive configuration...
+          </div>
+        ) : !driveClientId ? (
+          <div className="rounded-xl border border-[#222226] bg-[#111113] p-6 space-y-4">
+            <div className="space-y-1">
+              <h3 className="text-sm font-medium text-[#f4f4f5]">
+                Configure with your own Google OAuth Client ID
+              </h3>
+              <p className="text-xs text-[#a1a1aa] leading-relaxed max-w-2xl">
+                Folio keeps all credentials out of the public repository. To enable read-only Google Drive imports on your host, supply a Google Cloud OAuth 2.0 Web Client ID at runtime:
+              </p>
+            </div>
+
+            <ol className="list-decimal list-inside space-y-2 text-xs text-[#d4d4d8] leading-relaxed">
+              <li>
+                In Google Cloud Console, enable the <span className="text-[#f4f4f5]">Google Drive API</span> and create an <span className="text-[#f4f4f5]">OAuth 2.0 Client ID (Web application)</span>.
+              </li>
+              <li>
+                Add your Folio URL under <span className="text-[#f4f4f5]">Authorized JavaScript origins</span>
+                {currentOrigin && (
+                  <span className="inline-flex items-center gap-1.5 ml-2 align-middle">
+                    <code className="px-2 py-0.5 rounded bg-[#08080a] border border-[#262629] font-[var(--font-mono)] text-[11px] text-[#e5a93b]">
+                      {currentOrigin}
+                    </code>
+                    <button
+                      type="button"
+                      onClick={() => void copySnippet('origin', currentOrigin)}
+                      className="inline-flex items-center gap-1 text-[11px] text-[#a1a1aa] hover:text-[#f4f4f5] cursor-pointer"
+                    >
+                      {copiedKey === 'origin' ? (
+                        <Check className="w-3 h-3 text-[#e5a93b]" />
+                      ) : (
+                        <Copy className="w-3 h-3" />
+                      )}
+                      <span>{copiedKey === 'origin' ? 'Copied' : 'Copy'}</span>
+                    </button>
+                  </span>
+                )}
+                .
+              </li>
+              <li>
+                Paste the Client ID (<code className="font-[var(--font-mono)] text-[#a1a1aa]">*.apps.googleusercontent.com</code>) into <span className="text-[#f4f4f5]">Home Assistant → Folio → Configuration → Google OAuth Client ID</span> (or set <code className="font-[var(--font-mono)] text-[#a1a1aa]">GOOGLE_CLIENT_ID</code> in Docker) and restart Folio.
+              </li>
+            </ol>
+
+            <p className="text-xs text-[#71717a]">
+              Google Drive is completely optional—you can upload photos, videos, and ZIP archives directly in the Galleries tab anytime.
+            </p>
           </div>
         ) : !token ? (
           <div className="rounded-xl border border-[#222226] bg-[#111113] p-7 flex flex-col sm:flex-row sm:items-center justify-between gap-6">
@@ -246,7 +310,7 @@ export const DriveAndSystemTab: React.FC<DriveAndSystemTabProps> = ({
                 Link your Google Drive folders
               </h3>
               <p className="text-sm text-[#a1a1aa] leading-relaxed">
-                Sign in with Google to browse your photo folders and import selected images into any Folio gallery. Access is read-only and stays in memory during your session.
+                Sign in with Google to browse your folders and import selected photos or videos into any Folio gallery. Access is read-only and stays in memory during your session.
               </p>
             </div>
 
@@ -305,19 +369,21 @@ export const DriveAndSystemTab: React.FC<DriveAndSystemTabProps> = ({
               </div>
 
               <div className="flex flex-wrap items-center gap-2.5">
-                {images.length > 0 && (
+                {media.length > 0 && (
                   <button
                     type="button"
                     onClick={() =>
                       setSelectedIds(
-                        selectedIds.size === images.length
+                        selectedIds.size === media.length
                           ? new Set()
-                          : new Set(images.map((i) => i.id))
+                          : new Set(media.map((i) => i.id))
                       )
                     }
                     className="text-xs text-[#a1a1aa] hover:text-[#f4f4f5] cursor-pointer"
                   >
-                    {selectedIds.size === images.length ? 'Clear selection' : `Select all (${images.length})`}
+                    {selectedIds.size === media.length
+                      ? 'Clear selection'
+                      : `Select all (${media.length})`}
                   </button>
                 )}
 
@@ -365,9 +431,9 @@ export const DriveAndSystemTab: React.FC<DriveAndSystemTabProps> = ({
                 <div className="py-12 text-center text-sm text-[#71717a]">
                   Loading Google Drive folder...
                 </div>
-              ) : folders.length === 0 && images.length === 0 ? (
+              ) : folders.length === 0 && media.length === 0 ? (
                 <div className="py-12 text-center text-sm text-[#71717a]">
-                  No subfolders or images found in this Drive folder.
+                  No subfolders, photos, or supported videos found in this Drive folder.
                 </div>
               ) : (
                 <>
@@ -389,15 +455,16 @@ export const DriveAndSystemTab: React.FC<DriveAndSystemTabProps> = ({
                     </div>
                   )}
 
-                  {images.length > 0 && (
+                  {media.length > 0 && (
                     <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-3">
-                      {images.map((img) => {
-                        const selected = selectedIds.has(img.id);
+                      {media.map((item) => {
+                        const selected = selectedIds.has(item.id);
+                        const video = isDriveVideo(item);
                         return (
                           <button
-                            key={img.id}
+                            key={item.id}
                             type="button"
-                            onClick={() => toggleImage(img.id)}
+                            onClick={() => toggleItem(item.id)}
                             className={`text-left rounded-lg overflow-hidden border transition-colors cursor-pointer ${
                               selected
                                 ? 'border-[#e5a93b] bg-[#e5a93b]/10'
@@ -405,17 +472,25 @@ export const DriveAndSystemTab: React.FC<DriveAndSystemTabProps> = ({
                             }`}
                           >
                             <div className="relative aspect-[4/3] bg-[#0b0b0c] overflow-hidden">
-                              {img.thumbnailLink ? (
+                              {item.thumbnailLink ? (
                                 <img
-                                  src={img.thumbnailLink}
-                                  alt={img.name}
+                                  src={item.thumbnailLink}
+                                  alt={item.name}
                                   referrerPolicy="no-referrer"
                                   className="w-full h-full object-cover"
                                 />
                               ) : (
                                 <div className="w-full h-full flex items-center justify-center text-[11px] text-[#71717a]">
-                                  Image
+                                  {video ? 'Video' : 'Image'}
                                 </div>
+                              )}
+                              {video && (
+                                <span
+                                  aria-hidden="true"
+                                  className="pointer-events-none absolute bottom-2 right-2 h-6 w-6 rounded-full bg-black/70 border border-white/20 text-[#f4f4f5] flex items-center justify-center"
+                                >
+                                  <Play className="w-3 h-3 fill-current ml-0.5" />
+                                </span>
                               )}
                               {selected && (
                                 <div className="absolute top-2 right-2 h-5 w-5 rounded bg-[#e5a93b] text-[#0b0b0c] flex items-center justify-center">
@@ -423,7 +498,7 @@ export const DriveAndSystemTab: React.FC<DriveAndSystemTabProps> = ({
                                 </div>
                               )}
                             </div>
-                            <div className="p-2 text-xs text-[#d4d4d8] truncate">{img.name}</div>
+                            <div className="p-2 text-xs text-[#d4d4d8] truncate">{item.name}</div>
                           </button>
                         );
                       })}
@@ -473,7 +548,7 @@ export const DriveAndSystemTab: React.FC<DriveAndSystemTabProps> = ({
               {DOCKER_COMPOSE_SNIPPET}
             </pre>
             <p className="text-xs text-[#8e8e96] leading-relaxed">
-              All uploaded photos, galleries, schedules, and display settings live in the single mounted <code className="font-[var(--font-mono)] text-[#d4d4d8]">/data</code> volume for effortless backups.
+              All uploaded photos, videos, galleries, schedules, and display settings live in the single mounted <code className="font-[var(--font-mono)] text-[#d4d4d8]">/data</code> volume for effortless backups.
             </p>
           </div>
 

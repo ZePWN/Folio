@@ -20,5 +20,7 @@ ingress: true
 ingress_port: 3000
 panel_icon: "mdi:image-multiple-outline"
 panel_title: "Folio"
-options: {}
-schema: {}
+options:
+  google_client_id: ""
+schema:
+  google_client_id: "str?"

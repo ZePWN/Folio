@@ -2,154 +2,100 @@
   "photos": [
     {
       "id": "sample-nordic-concrete",
-      "filename": "gallery_nordic_concrete_1798064381400.jpg",
-      "title": "North Atrium, Late Sun",
-      "url": "/src/assets/images/gallery_nordic_concrete_1798064381400.jpg",
-      "width": 1376,
-      "height": 768,
-      "aspectRatio": 1.7917,
-      "sizeBytes": 805752,
+      "filename": "sample_concrete_stairs_declan_sun.jpg",
+      "title": "Concrete Steps in Late Sun",
+      "url": "/src/assets/images/sample_concrete_stairs_declan_sun.jpg",
+      "width": 2000,
+      "height": 1250,
+      "aspectRatio": 1.6,
+      "sizeBytes": 586345,
       "source": "sample",
       "galleryIds": [
         "gal-architecture"
       ],
-      "uploadedAt": "2026-12-25T19:29:12.997Z",
-      "exif": {
-        "camera": "Leica M11",
-        "lens": "Summilux-M 35mm f/1.4",
-        "focalLength": "35mm",
-        "aperture": "f/8",
-        "shutterSpeed": "1/250s",
-        "iso": "64",
-        "dateTaken": "2026-09-14",
-        "location": "Humlebaek, Denmark"
-      }
+      "uploadedAt": "2026-12-25T19:29:12.997Z"
     },
     {
       "id": "sample-coastal-mist",
-      "filename": "gallery_coastal_mist_1798064380862.jpg",
+      "filename": "sample_basalt_cliffs_adam_jang.jpg",
       "title": "Basalt Sea Cliffs in Fog",
-      "url": "/src/assets/images/gallery_coastal_mist_1798064380862.jpg",
-      "width": 1200,
-      "height": 896,
-      "aspectRatio": 1.3393,
-      "sizeBytes": 659925,
+      "url": "/src/assets/images/sample_basalt_cliffs_adam_jang.jpg",
+      "width": 2000,
+      "height": 1333,
+      "aspectRatio": 1.5004,
+      "sizeBytes": 425743,
       "source": "sample",
       "galleryIds": [
         "gal-horizons"
       ],
       "uploadedAt": "2026-12-25T19:29:12.997Z",
       "exif": {
-        "camera": "Hasselblad X2D 100C",
-        "lens": "XCD 55mm f/2.5V",
-        "focalLength": "55mm",
-        "aperture": "f/11",
-        "shutterSpeed": "2.5s",
-        "iso": "64",
-        "dateTaken": "2026-10-03",
-        "location": "Reykjanes, Iceland"
+        "location": "Vík, Iceland"
       }
     },
     {
       "id": "sample-ceramic-study",
-      "filename": "gallery_ceramic_study_1798064381106.jpg",
-      "title": "Stoneware & Limestone Plinth",
-      "url": "/src/assets/images/gallery_ceramic_study_1798064381106.jpg",
-      "width": 896,
-      "height": 1200,
-      "aspectRatio": 0.7467,
-      "sizeBytes": 736858,
+      "filename": "sample_stoneware_vessel_priscilla_du_preez.jpg",
+      "title": "Stoneware & Linen Study",
+      "url": "/src/assets/images/sample_stoneware_vessel_priscilla_du_preez.jpg",
+      "width": 1800,
+      "height": 2700,
+      "aspectRatio": 0.6667,
+      "sizeBytes": 447341,
       "source": "sample",
       "galleryIds": [
         "gal-studies"
       ],
-      "uploadedAt": "2026-12-25T19:29:12.997Z",
-      "exif": {
-        "camera": "Fujifilm GFX 100S",
-        "lens": "GF 80mm f/1.7 R WR",
-        "focalLength": "80mm",
-        "aperture": "f/4",
-        "shutterSpeed": "1/125s",
-        "iso": "100",
-        "dateTaken": "2026-08-22",
-        "location": "Kyoto, Japan"
-      }
+      "uploadedAt": "2026-12-25T19:29:12.997Z"
     },
     {
       "id": "sample-monochrome-stairs",
-      "filename": "gallery_monochrome_stairs_1798064380789.jpg",
-      "title": "Oculus Spiral",
-      "url": "/src/assets/images/gallery_monochrome_stairs_1798064380789.jpg",
-      "width": 1024,
-      "height": 1024,
-      "aspectRatio": 1,
-      "sizeBytes": 746347,
+      "filename": "sample_monochrome_atrium_eric_xie.jpg",
+      "title": "Monochrome Oculus",
+      "url": "/src/assets/images/sample_monochrome_atrium_eric_xie.jpg",
+      "width": 1800,
+      "height": 1200,
+      "aspectRatio": 1.5,
+      "sizeBytes": 351642,
       "source": "sample",
       "galleryIds": [
         "gal-architecture",
         "gal-studies"
       ],
-      "uploadedAt": "2026-12-25T19:29:12.997Z",
-      "exif": {
-        "camera": "Leica M11 Monochrom",
-        "lens": "Super-Elmar-M 21mm f/3.4",
-        "focalLength": "21mm",
-        "aperture": "f/5.6",
-        "shutterSpeed": "1/500s",
-        "iso": "125",
-        "dateTaken": "2026-07-19",
-        "location": "Basel, Switzerland"
-      }
+      "uploadedAt": "2026-12-25T19:29:12.997Z"
     },
     {
       "id": "sample-cypress-dusk",
-      "filename": "gallery_cypress_dusk_1798064381882.jpg",
-      "title": "Cypress Ridge at Twilight",
-      "url": "/src/assets/images/gallery_cypress_dusk_1798064381882.jpg",
-      "width": 768,
-      "height": 1376,
-      "aspectRatio": 0.5581,
-      "sizeBytes": 681025,
+      "filename": "sample_tuscany_cypress_nella_n.jpg",
+      "title": "Cypress Ridge in Mist",
+      "url": "/src/assets/images/sample_tuscany_cypress_nella_n.jpg",
+      "width": 1800,
+      "height": 2400,
+      "aspectRatio": 0.75,
+      "sizeBytes": 643986,
       "source": "sample",
       "galleryIds": [
         "gal-horizons"
       ],
       "uploadedAt": "2026-12-25T19:29:12.997Z",
       "exif": {
-        "camera": "Pentax 67II",
-        "lens": "105mm f/2.4",
-        "focalLength": "105mm",
-        "aperture": "f/4",
-        "shutterSpeed": "1/60s",
-        "iso": "400",
-        "dateTaken": "2026-06-11",
-        "location": "Val d’Orcia, Italy"
+        "location": "Tuscany, Italy"
       }
     },
     {
       "id": "sample-desert-dune",
-      "filename": "gallery_desert_dune_1798064382989.jpg",
-      "title": "Ochre Crest, First Light",
-      "url": "/src/assets/images/gallery_desert_dune_1798064382989.jpg",
-      "width": 1264,
-      "height": 848,
-      "aspectRatio": 1.4906,
-      "sizeBytes": 680798,
+      "filename": "sample_ochre_dunes_wolfgang_hasselmann.jpg",
+      "title": "Ochre Dunes, Low Light",
+      "url": "/src/assets/images/sample_ochre_dunes_wolfgang_hasselmann.jpg",
+      "width": 2000,
+      "height": 1333,
+      "aspectRatio": 1.5004,
+      "sizeBytes": 166549,
       "source": "sample",
       "galleryIds": [
         "gal-horizons"
       ],
-      "uploadedAt": "2026-12-25T19:29:12.997Z",
-      "exif": {
-        "camera": "Hasselblad X2D 100C",
-        "lens": "XCD 90mm f/2.5V",
-        "focalLength": "90mm",
-        "aperture": "f/8",
-        "shutterSpeed": "1/400s",
-        "iso": "64",
-        "dateTaken": "2026-05-08",
-        "location": "Sossusvlei, Namibia"
-      }
+      "uploadedAt": "2026-12-25T19:29:12.997Z"
     }
   ],
   "galleries": [
@@ -240,6 +186,7 @@
     "kenBurns": true,
     "kenBurnsIntensity": 45,
     "videoSoundEnabled": false,
+    "videoPlaybackMode": "loop_until_swap",
     "maxPanels": 4,
     "gutterPx": 8,
     "radiusPx": 4,
@@ -257,6 +204,8 @@
     "weatherPosition": "bottom-right",
     "showMetadata": true,
     "metadataPosition": "top-left",
+    "metadataStyle": "hairline",
+    "metadataLayout": "inline",
     "metadataFields": [
       "title",
       "gallery",
@@ -270,5 +219,5 @@
     "pixelShiftEnabled": true,
     "pixelShiftIntervalSec": 120
   },
-  "version": 5
+  "version": 7
 }

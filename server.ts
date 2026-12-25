@@ -18,6 +18,9 @@ import type {
   DisplaySettings,
   Gallery,
   MetadataField,
+  MetadataLayout,
+  MetadataPosition,
+  MetadataStyle,
   OverlayCorner,
   PhotoExif,
   PhotoItem,
@@ -143,115 +146,61 @@ function buildSeedState(): StoredState {
     fallbackW: number;
     fallbackH: number;
     galleryIds: string[];
-    exif: PhotoExif;
+    exif?: PhotoExif;
   }> = [
     {
       id: 'sample-nordic-concrete',
-      title: 'North Atrium, Late Sun',
-      url: '/src/assets/images/gallery_nordic_concrete_1798064381400.jpg',
-      fallbackW: 1920,
-      fallbackH: 1080,
+      title: 'Concrete Steps in Late Sun',
+      url: '/src/assets/images/sample_concrete_stairs_declan_sun.jpg',
+      fallbackW: 2000,
+      fallbackH: 1250,
       galleryIds: ['gal-architecture'],
-      exif: {
-        camera: 'Leica M11',
-        lens: 'Summilux-M 35mm f/1.4',
-        focalLength: '35mm',
-        aperture: 'f/8',
-        shutterSpeed: '1/250s',
-        iso: '64',
-        dateTaken: '2026-09-14',
-        location: 'Humlebaek, Denmark',
-      },
     },
     {
       id: 'sample-coastal-mist',
       title: 'Basalt Sea Cliffs in Fog',
-      url: '/src/assets/images/gallery_coastal_mist_1798064380862.jpg',
-      fallbackW: 1600,
-      fallbackH: 1200,
+      url: '/src/assets/images/sample_basalt_cliffs_adam_jang.jpg',
+      fallbackW: 2000,
+      fallbackH: 1333,
       galleryIds: ['gal-horizons'],
       exif: {
-        camera: 'Hasselblad X2D 100C',
-        lens: 'XCD 55mm f/2.5V',
-        focalLength: '55mm',
-        aperture: 'f/11',
-        shutterSpeed: '2.5s',
-        iso: '64',
-        dateTaken: '2026-10-03',
-        location: 'Reykjanes, Iceland',
+        location: 'Vík, Iceland',
       },
     },
     {
       id: 'sample-ceramic-study',
-      title: 'Stoneware & Limestone Plinth',
-      url: '/src/assets/images/gallery_ceramic_study_1798064381106.jpg',
-      fallbackW: 1200,
-      fallbackH: 1600,
+      title: 'Stoneware & Linen Study',
+      url: '/src/assets/images/sample_stoneware_vessel_priscilla_du_preez.jpg',
+      fallbackW: 1800,
+      fallbackH: 2700,
       galleryIds: ['gal-studies'],
-      exif: {
-        camera: 'Fujifilm GFX 100S',
-        lens: 'GF 80mm f/1.7 R WR',
-        focalLength: '80mm',
-        aperture: 'f/4',
-        shutterSpeed: '1/125s',
-        iso: '100',
-        dateTaken: '2026-08-22',
-        location: 'Kyoto, Japan',
-      },
     },
     {
       id: 'sample-monochrome-stairs',
-      title: 'Oculus Spiral',
-      url: '/src/assets/images/gallery_monochrome_stairs_1798064380789.jpg',
-      fallbackW: 1400,
-      fallbackH: 1400,
+      title: 'Monochrome Oculus',
+      url: '/src/assets/images/sample_monochrome_atrium_eric_xie.jpg',
+      fallbackW: 1800,
+      fallbackH: 1200,
       galleryIds: ['gal-architecture', 'gal-studies'],
-      exif: {
-        camera: 'Leica M11 Monochrom',
-        lens: 'Super-Elmar-M 21mm f/3.4',
-        focalLength: '21mm',
-        aperture: 'f/5.6',
-        shutterSpeed: '1/500s',
-        iso: '125',
-        dateTaken: '2026-07-19',
-        location: 'Basel, Switzerland',
-      },
     },
     {
       id: 'sample-cypress-dusk',
-      title: 'Cypress Ridge at Twilight',
-      url: '/src/assets/images/gallery_cypress_dusk_1798064381882.jpg',
-      fallbackW: 1080,
-      fallbackH: 1920,
+      title: 'Cypress Ridge in Mist',
+      url: '/src/assets/images/sample_tuscany_cypress_nella_n.jpg',
+      fallbackW: 1800,
+      fallbackH: 2400,
       galleryIds: ['gal-horizons'],
       exif: {
-        camera: 'Pentax 67II',
-        lens: '105mm f/2.4',
-        focalLength: '105mm',
-        aperture: 'f/4',
-        shutterSpeed: '1/60s',
-        iso: '400',
-        dateTaken: '2026-06-11',
-        location: 'Val d’Orcia, Italy',
+        location: 'Tuscany, Italy',
       },
     },
     {
       id: 'sample-desert-dune',
-      title: 'Ochre Crest, First Light',
-      url: '/src/assets/images/gallery_desert_dune_1798064382989.jpg',
-      fallbackW: 1800,
-      fallbackH: 1200,
+      title: 'Ochre Dunes, Low Light',
+      url: '/src/assets/images/sample_ochre_dunes_wolfgang_hasselmann.jpg',
+      fallbackW: 2000,
+      fallbackH: 1333,
       galleryIds: ['gal-horizons'],
-      exif: {
-        camera: 'Hasselblad X2D 100C',
-        lens: 'XCD 90mm f/2.5V',
-        focalLength: '90mm',
-        aperture: 'f/8',
-        shutterSpeed: '1/400s',
-        iso: '64',
-        dateTaken: '2026-05-08',
-        location: 'Sossusvlei, Namibia',
-      },
     },
   ];
 
@@ -343,6 +292,34 @@ function loadState(): StoredState {
       settings: { ...DEFAULT_SETTINGS, ...(parsed.settings || {}) },
       version: typeof parsed.version === 'number' ? parsed.version : 1,
     };
+
+    // Migrate any persisted legacy bundled sample paths to the current bundled sample assets
+    const currentSamples = new Map(buildSeedState().photos.map((p) => [p.id, p]));
+    let migrated = false;
+    merged.photos = merged.photos.map((photo) => {
+      if (photo.source !== 'sample') return photo;
+      const replacement = currentSamples.get(photo.id);
+      if (!replacement) return photo;
+      if (photo.url !== replacement.url && !fs.existsSync(sampleImagePath(photo.url))) {
+        migrated = true;
+        return {
+          ...photo,
+          filename: replacement.filename,
+          title: replacement.title,
+          url: replacement.url,
+          width: replacement.width,
+          height: replacement.height,
+          aspectRatio: replacement.aspectRatio,
+          sizeBytes: replacement.sizeBytes,
+          exif: replacement.exif,
+        };
+      }
+      return photo;
+    });
+    if (migrated) {
+      saveStateAtomic(merged);
+    }
+
     return merged;
   } catch (err) {
     console.error('Failed to read state.json, re-seeding:', err);
@@ -834,6 +811,16 @@ function sanitizeSettingsPatch(patch: Record<string, unknown>, current: DisplayS
   const aspectModes = new Set<AspectRatioMode>(['relaxed', 'balanced', 'strict']);
   const videoPlaybackModes = new Set<VideoPlaybackMode>(['loop_until_swap', 'play_once_and_swap']);
   const corners = new Set<OverlayCorner>(['bottom-left', 'bottom-right', 'top-left', 'top-right']);
+  const metadataPositions = new Set<MetadataPosition>([
+    'top-left',
+    'top-center',
+    'top-right',
+    'bottom-left',
+    'bottom-center',
+    'bottom-right',
+  ]);
+  const metadataStyles = new Set<MetadataStyle>(['hairline', 'editorial', 'technical', 'minimal_caps']);
+  const metadataLayouts = new Set<MetadataLayout>(['inline', 'stacked']);
   const metaFields = new Set<MetadataField>(['title', 'gallery', 'camera', 'exposure', 'date']);
 
   const next: DisplaySettings = { ...current };
@@ -906,8 +893,23 @@ function sanitizeSettingsPatch(patch: Record<string, unknown>, current: DisplayS
   }
 
   if (typeof patch.showMetadata === 'boolean') next.showMetadata = patch.showMetadata;
-  if (typeof patch.metadataPosition === 'string' && corners.has(patch.metadataPosition as OverlayCorner)) {
-    next.metadataPosition = patch.metadataPosition as OverlayCorner;
+  if (
+    typeof patch.metadataPosition === 'string' &&
+    metadataPositions.has(patch.metadataPosition as MetadataPosition)
+  ) {
+    next.metadataPosition = patch.metadataPosition as MetadataPosition;
+  }
+  if (
+    typeof patch.metadataStyle === 'string' &&
+    metadataStyles.has(patch.metadataStyle as MetadataStyle)
+  ) {
+    next.metadataStyle = patch.metadataStyle as MetadataStyle;
+  }
+  if (
+    typeof patch.metadataLayout === 'string' &&
+    metadataLayouts.has(patch.metadataLayout as MetadataLayout)
+  ) {
+    next.metadataLayout = patch.metadataLayout as MetadataLayout;
   }
   if (Array.isArray(patch.metadataFields)) {
     next.metadataFields = patch.metadataFields.filter(
@@ -967,12 +969,46 @@ async function startServer(): Promise<void> {
   app.disable('x-powered-by');
   app.use(express.json({ limit: '4mb' }));
 
+  const GOOGLE_CLIENT_ID_PATTERN = /^[a-zA-Z0-9._-]{8,200}\.apps\.googleusercontent\.com$/;
+
+  const getConfiguredGoogleClientId = (): string | null => {
+    const fromEnv =
+      typeof process.env.GOOGLE_CLIENT_ID === 'string' ? process.env.GOOGLE_CLIENT_ID.trim() : '';
+    if (fromEnv && GOOGLE_CLIENT_ID_PATTERN.test(fromEnv)) {
+      return fromEnv;
+    }
+    const optionsPath = path.join(DATA_DIR, 'options.json');
+    try {
+      if (fs.existsSync(optionsPath)) {
+        const parsed = JSON.parse(fs.readFileSync(optionsPath, 'utf-8')) as {
+          google_client_id?: unknown;
+        };
+        const fromOptions =
+          typeof parsed.google_client_id === 'string' ? parsed.google_client_id.trim() : '';
+        if (fromOptions && GOOGLE_CLIENT_ID_PATTERN.test(fromOptions)) {
+          return fromOptions;
+        }
+      }
+    } catch {
+      // Ignore unreadable or malformed Home Assistant options.json
+    }
+    return null;
+  };
+
   app.get('/api/health', (_req: Request, res: Response) => {
     res.json({
       status: 'ok',
       photos: state.photos.length,
       galleries: state.galleries.length,
       displays: countConnectedDisplays(),
+    });
+  });
+
+  app.get('/api/drive-config', (_req: Request, res: Response) => {
+    const clientId = getConfiguredGoogleClientId();
+    res.json({
+      configured: Boolean(clientId),
+      clientId,
     });
   });
 

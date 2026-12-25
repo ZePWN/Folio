@@ -11,9 +11,7 @@ import {
 } from 'lucide-react';
 import type {
   DisplaySettings,
-  Gallery,
   OverlayCorner,
-  PhotoItem,
   WeatherData,
 } from '../shared/types';
 
@@ -21,9 +19,6 @@ interface DisplayOverlaysProps {
   settings: DisplaySettings;
   weather: WeatherData | null;
   now: Date;
-  featuredPhoto: PhotoItem | null;
-  galleries: Gallery[];
-  activeLabel: string;
 }
 
 const CORNER_CLASSES: Record<OverlayCorner, string> = {
@@ -72,9 +67,6 @@ export const DisplayOverlays: React.FC<DisplayOverlaysProps> = ({
   settings,
   weather,
   now,
-  featuredPhoto,
-  galleries,
-  activeLabel,
 }) => {
   const clock = formatClock(now, settings.clock24h);
   const dateText = formatDate(now);
@@ -133,64 +125,6 @@ export const DisplayOverlays: React.FC<DisplayOverlaysProps> = ({
         </div>
       </div>
     );
-  }
-
-  if (settings.showMetadata && featuredPhoto && settings.metadataFields.length > 0) {
-    const fields = settings.metadataFields;
-    const galleryNames = featuredPhoto.galleryIds
-      .map((gid) => galleries.find((g) => g.id === gid)?.name)
-      .filter(Boolean) as string[];
-    const exif = featuredPhoto.exif;
-    const exposureParts = [exif?.focalLength, exif?.aperture, exif?.shutterSpeed, exif?.iso ? `ISO ${exif.iso}` : undefined]
-      .filter(Boolean) as string[];
-
-    const primaryLine = fields.includes('title') ? featuredPhoto.title : null;
-    const secondaryParts: string[] = [];
-    if (fields.includes('gallery')) {
-      secondaryParts.push(galleryNames[0] || activeLabel);
-    }
-    if (fields.includes('camera') && exif?.camera) {
-      secondaryParts.push(exif.camera);
-    }
-    if (fields.includes('date') && exif?.dateTaken) {
-      secondaryParts.push(exif.dateTaken);
-    }
-    const showExposure = fields.includes('exposure') && exposureParts.length > 0;
-
-    if (primaryLine || secondaryParts.length > 0 || showExposure) {
-      buckets[settings.metadataPosition].push(
-        <div
-          key="metadata"
-          className="flex flex-col max-w-[360px] select-none transition-opacity duration-700"
-          style={{ textShadow: '0 2px 16px rgba(0,0,0,0.88)' }}
-        >
-          {primaryLine && (
-            <div className="font-[var(--font-serif)] text-[clamp(1.1rem,1.6vw,1.45rem)] font-medium tracking-[0.01em] text-[#f4f4f5]/95 leading-snug">
-              {primaryLine}
-            </div>
-          )}
-          {secondaryParts.length > 0 && (
-            <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[12px] text-[#f4f4f5]/75 tracking-[0.015em]">
-              {secondaryParts.map((part, idx) => (
-                <React.Fragment key={`${part}-${idx}`}>
-                  {idx > 0 && (
-                    <span aria-hidden="true" className="text-[#f4f4f5]/40">
-                      ·
-                    </span>
-                  )}
-                  <span>{part}</span>
-                </React.Fragment>
-              ))}
-            </div>
-          )}
-          {showExposure && (
-            <div className="mt-1 font-[var(--font-mono)] text-[11px] text-[#f4f4f5]/65 tabular-nums tracking-[0.02em]">
-              {exposureParts.join('  ')}
-            </div>
-          )}
-        </div>
-      );
-    }
   }
 
   const hasBottomLeft = buckets['bottom-left'].length > 0;

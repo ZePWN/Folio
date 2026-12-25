@@ -5,6 +5,7 @@ import { DisplayTab } from './manage/DisplayTab';
 import { DriveAndSystemTab } from './manage/DriveAndSystemTab';
 import { GalleriesTab } from './manage/GalleriesTab';
 import { OverlaysTab } from './manage/OverlaysTab';
+import { SettingsFooter } from './manage/SettingsFooter';
 
 export type ManageTabId = 'galleries' | 'display' | 'overlays' | 'drive';
 
@@ -150,6 +151,8 @@ export const ManagementConsole: React.FC<ManagementConsoleProps> = ({
               onToast={onToast}
             />
           )}
+
+          <SettingsFooter />
         </div>
       </main>
     </div>

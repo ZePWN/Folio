@@ -9,6 +9,8 @@ services:
       - NODE_ENV=production
       - PORT=3000
       - DATA_DIR=/data
+      # Optional: enable read-only Google Drive imports with your own Google Cloud Web Client ID
+      # - GOOGLE_CLIENT_ID=your-client-id.apps.googleusercontent.com
     volumes:
       - ./folio-data:/data
     healthcheck:

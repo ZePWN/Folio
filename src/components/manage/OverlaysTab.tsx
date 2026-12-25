@@ -1,11 +1,17 @@
 import React, { useState } from 'react';
 import { CloudSun, Moon, Search } from 'lucide-react';
 import { api } from '../../lib/api';
+import { PhotoMetadataCaption } from '../PhotoMetadataCaption';
 import type {
   CityResult,
   DisplaySettings,
+  Gallery,
   MetadataField,
+  MetadataLayout,
+  MetadataPosition,
+  MetadataStyle,
   OverlayCorner,
+  PhotoItem,
   WeatherData,
 } from '../../shared/types';
 
@@ -23,6 +29,47 @@ const CORNERS: Array<{ id: OverlayCorner; label: string }> = [
   { id: 'bottom-right', label: 'Bottom Right' },
 ];
 
+const METADATA_POSITIONS: Array<{ id: MetadataPosition; label: string; shortLabel: string }> = [
+  { id: 'top-left', label: 'Top Left', shortLabel: 'Top Left' },
+  { id: 'top-center', label: 'Top Center', shortLabel: 'Top Center' },
+  { id: 'top-right', label: 'Top Right', shortLabel: 'Top Right' },
+  { id: 'bottom-left', label: 'Bottom Left', shortLabel: 'Bottom Left' },
+  { id: 'bottom-center', label: 'Bottom Center', shortLabel: 'Bottom Center' },
+  { id: 'bottom-right', label: 'Bottom Right', shortLabel: 'Bottom Right' },
+];
+
+const METADATA_STYLES: Array<{
+  id: MetadataStyle;
+  label: string;
+  desc: string;
+  specimenClass: string;
+}> = [
+  {
+    id: 'hairline',
+    label: 'Hairline Thin',
+    desc: 'Ultra-thin geometric sans with airy tracking.',
+    specimenClass: 'font-[var(--font-display)] font-extralight tracking-[0.06em] text-[13px]',
+  },
+  {
+    id: 'editorial',
+    label: 'Editorial Serif',
+    desc: 'Fine-art gallery serif paired with subtle details.',
+    specimenClass: 'font-[var(--font-serif)] font-normal tracking-[0.01em] text-[16px]',
+  },
+  {
+    id: 'technical',
+    label: 'Darkroom Mono',
+    desc: 'Contact-sheet tabular monospace typography.',
+    specimenClass: 'font-[var(--font-mono)] font-light tracking-[0.03em] text-[11.5px]',
+  },
+  {
+    id: 'minimal_caps',
+    label: 'Gallery Placard',
+    desc: 'Quiet, wide-spaced museum uppercase.',
+    specimenClass: 'font-[var(--font-display)] font-light uppercase tracking-[0.16em] text-[10.5px]',
+  },
+];
+
 const META_FIELDS: Array<{ id: MetadataField; label: string }> = [
   { id: 'title', label: 'Title' },
   { id: 'gallery', label: 'Gallery' },
@@ -30,6 +77,37 @@ const META_FIELDS: Array<{ id: MetadataField; label: string }> = [
   { id: 'exposure', label: 'Exposure' },
   { id: 'date', label: 'Date' },
 ];
+
+const PREVIEW_GALLERIES: Gallery[] = [
+  {
+    id: 'preview-gal',
+    name: 'Quiet Horizons',
+    description: '',
+    createdAt: '',
+  },
+];
+
+const PREVIEW_PHOTO: PhotoItem = {
+  id: 'preview-photo',
+  filename: 'preview.jpg',
+  title: 'Basalt Sea Cliffs in Fog',
+  url: '',
+  width: 1600,
+  height: 1067,
+  aspectRatio: 1.5,
+  sizeBytes: 0,
+  source: 'sample',
+  galleryIds: ['preview-gal'],
+  uploadedAt: '',
+  exif: {
+    camera: 'Leica M11',
+    focalLength: '35mm',
+    aperture: 'f/8',
+    shutterSpeed: '1/250s',
+    iso: '64',
+    dateTaken: '2026-10-03',
+  },
+};
 
 function CornerSelect({
   value,
@@ -335,14 +413,14 @@ export const OverlaysTab: React.FC<OverlaysTabProps> = ({
       </section>
 
       {/* Photo Metadata & EXIF */}
-      <section className="space-y-5 pt-8 border-t border-[#222226]">
+      <section className="space-y-6 pt-8 border-t border-[#222226]">
         <div className="flex items-start justify-between gap-4">
           <div>
             <h2 className="font-[var(--font-display)] text-lg font-medium text-[#f4f4f5]">
               Photo Metadata & EXIF
             </h2>
             <p className="text-sm text-[#a1a1aa] mt-0.5">
-              Display quiet editorial captions and camera exposure details for the active panel.
+              Shown individually on each image panel so every photograph carries its own caption and camera details.
             </p>
           </div>
           <label className="inline-flex items-center gap-2 text-sm text-[#f4f4f5] cursor-pointer shrink-0">
@@ -356,33 +434,138 @@ export const OverlaysTab: React.FC<OverlaysTabProps> = ({
           </label>
         </div>
 
-        <div className="flex flex-wrap items-end gap-6">
-          <CornerSelect
-            label="Position"
-            value={settings.metadataPosition}
-            onChange={(corner) => void onUpdateSettings({ metadataPosition: corner })}
-          />
+        <div className={settings.showMetadata ? 'space-y-6' : 'space-y-6 opacity-45 pointer-events-none'}>
+          {/* Live Caption Preview */}
+          <div className="relative h-36 sm:h-40 w-full rounded-xl overflow-hidden border border-[#262629] bg-gradient-to-br from-[#23272e] via-[#15171b] to-[#0a0a0c]">
+            <div
+              aria-hidden="true"
+              className="absolute inset-0 bg-[radial-gradient(circle_at_72%_28%,rgba(229,169,59,0.16),transparent_55%),radial-gradient(circle_at_24%_70%,rgba(148,163,184,0.14),transparent_58%)]"
+            />
+            <span className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 text-[10px] uppercase tracking-[0.2em] text-white/20 select-none pointer-events-none">
+              Image Panel Preview
+            </span>
+            <PhotoMetadataCaption
+              photo={PREVIEW_PHOTO}
+              galleries={PREVIEW_GALLERIES}
+              activeLabel="Quiet Horizons"
+              position={settings.metadataPosition ?? 'bottom-left'}
+              style={settings.metadataStyle ?? 'hairline'}
+              layout={settings.metadataLayout ?? 'inline'}
+              fields={settings.metadataFields}
+              compact
+            />
+          </div>
 
-          <div className="space-y-1.5">
-            <span className="text-xs text-[#a1a1aa] block">Fields shown</span>
-            <div className="flex flex-wrap gap-2">
-              {META_FIELDS.map((f) => {
-                const active = settings.metadataFields.includes(f.id);
+          {/* Caption Style */}
+          <div className="space-y-2">
+            <span className="text-xs text-[#a1a1aa] block">Typography style</span>
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+              {METADATA_STYLES.map((st) => {
+                const active = (settings.metadataStyle ?? 'hairline') === st.id;
                 return (
                   <button
-                    key={f.id}
+                    key={st.id}
                     type="button"
-                    onClick={() => toggleMetadataField(f.id)}
-                    className={`px-3 py-1.5 rounded-lg text-xs border transition-colors cursor-pointer ${
+                    onClick={() => void onUpdateSettings({ metadataStyle: st.id })}
+                    className={`text-left p-3.5 rounded-xl border transition-colors cursor-pointer ${
                       active
-                        ? 'bg-[#e5a93b]/15 border-[#e5a93b]/60 text-[#e5a93b]'
-                        : 'bg-[#141416] border-[#262629] text-[#a1a1aa] hover:text-[#f4f4f5]'
+                        ? 'bg-[#e5a93b]/10 border-[#e5a93b]/70'
+                        : 'bg-[#111113] border-[#222226] hover:border-[#34343a]'
                     }`}
                   >
-                    {f.label}
+                    <div className={`text-[#f4f4f5] leading-snug ${st.specimenClass}`}>
+                      Basalt Cliffs · 35mm
+                    </div>
+                    <div className={`mt-2 text-xs font-medium ${active ? 'text-[#e5a93b]' : 'text-[#d4d4d8]'}`}>
+                      {st.label}
+                    </div>
+                    <p className="mt-0.5 text-[11px] text-[#8e8e96] leading-relaxed">{st.desc}</p>
                   </button>
                 );
               })}
+            </div>
+          </div>
+
+          {/* Layout, Position on Image & Fields */}
+          <div className="grid grid-cols-1 lg:grid-cols-3 gap-6 items-start">
+            {/* Layout */}
+            <div className="space-y-2">
+              <span className="text-xs text-[#a1a1aa] block">Line layout</span>
+              <div className="inline-flex rounded-lg bg-[#141416] border border-[#262629] p-0.5">
+                {(
+                  [
+                    { id: 'inline', label: 'Horizontal Line (·)' },
+                    { id: 'stacked', label: 'Stacked' },
+                  ] as Array<{ id: MetadataLayout; label: string }>
+                ).map((opt) => {
+                  const active = (settings.metadataLayout ?? 'inline') === opt.id;
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => void onUpdateSettings({ metadataLayout: opt.id })}
+                      className={`px-3 py-1.5 text-xs rounded-md transition-colors cursor-pointer whitespace-nowrap ${
+                        active
+                          ? 'bg-[#e5a93b] text-[#0b0b0c] font-medium'
+                          : 'text-[#a1a1aa] hover:text-[#f4f4f5]'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  );
+                })}
+              </div>
+              <p className="text-[11px] text-[#71717a] leading-relaxed">
+                Horizontal line joins enabled fields with subtle “·” separators along one edge.
+              </p>
+            </div>
+
+            {/* Position on Each Image */}
+            <div className="space-y-2">
+              <span className="text-xs text-[#a1a1aa] block">Position on each image</span>
+              <div className="grid grid-cols-3 gap-1.5 max-w-[280px]">
+                {METADATA_POSITIONS.map((pos) => {
+                  const active = (settings.metadataPosition ?? 'bottom-left') === pos.id;
+                  return (
+                    <button
+                      key={pos.id}
+                      type="button"
+                      onClick={() => void onUpdateSettings({ metadataPosition: pos.id })}
+                      className={`px-2 py-2 rounded-lg text-[11px] border transition-colors cursor-pointer text-center whitespace-nowrap ${
+                        active
+                          ? 'bg-[#e5a93b]/15 border-[#e5a93b]/70 text-[#e5a93b] font-medium'
+                          : 'bg-[#141416] border-[#262629] text-[#a1a1aa] hover:text-[#f4f4f5] hover:border-[#34343a]'
+                      }`}
+                    >
+                      {pos.shortLabel}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Fields Shown */}
+            <div className="space-y-2">
+              <span className="text-xs text-[#a1a1aa] block">Fields shown</span>
+              <div className="flex flex-wrap gap-2">
+                {META_FIELDS.map((f) => {
+                  const active = settings.metadataFields.includes(f.id);
+                  return (
+                    <button
+                      key={f.id}
+                      type="button"
+                      onClick={() => toggleMetadataField(f.id)}
+                      className={`px-3 py-1.5 rounded-lg text-xs border transition-colors cursor-pointer ${
+                        active
+                          ? 'bg-[#e5a93b]/15 border-[#e5a93b]/60 text-[#e5a93b]'
+                          : 'bg-[#141416] border-[#262629] text-[#a1a1aa] hover:text-[#f4f4f5]'
+                      }`}
+                    >
+                      {f.label}
+                    </button>
+                  );
+                })}
+              </div>
             </div>
           </div>
         </div>

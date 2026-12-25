@@ -24,12 +24,17 @@ import { isNightDimActive, isVideoItem, resolvePlayablePhotos } from '../shared/
 import type {
   AppState,
   Gallery,
+  MetadataField,
+  MetadataLayout,
+  MetadataPosition,
+  MetadataStyle,
   PhotoItem,
   RemoteCommandType,
   TransitionStyle,
   WeatherData,
 } from '../shared/types';
 import { DisplayOverlays } from './DisplayOverlays';
+import { PhotoMetadataCaption } from './PhotoMetadataCaption';
 
 interface SlideshowCanvasProps {
   state: AppState;
@@ -170,6 +175,13 @@ const MosaicPanel: React.FC<{
   videoSoundEnabled: boolean;
   loopVideo: boolean;
   onVideoEnded: (photoId: string) => void;
+  showMetadata: boolean;
+  metadataPosition: MetadataPosition;
+  metadataStyle: MetadataStyle;
+  metadataLayout: MetadataLayout;
+  metadataFields: MetadataField[];
+  galleries: Gallery[];
+  activeLabel: string;
 }> = ({
   slot,
   gutterPx,
@@ -183,6 +195,13 @@ const MosaicPanel: React.FC<{
   videoSoundEnabled,
   loopVideo,
   onVideoEnded,
+  showMetadata,
+  metadataPosition,
+  metadataStyle,
+  metadataLayout,
+  metadataFields,
+  galleries,
+  activeLabel,
 }) => {
   const [layers, setLayers] = useState<SlideLayer[]>([
     {
@@ -389,6 +408,18 @@ const MosaicPanel: React.FC<{
                           transform: 'scale(1) translate3d(0, 0, 0)',
                         }
                   }
+                />
+              )}
+
+              {showMetadata && !isFailed && (
+                <PhotoMetadataCaption
+                  photo={layer.photo}
+                  galleries={galleries}
+                  activeLabel={activeLabel}
+                  position={metadataPosition}
+                  style={metadataStyle}
+                  layout={metadataLayout}
+                  fields={metadataFields}
                 />
               )}
             </div>
@@ -1178,7 +1209,6 @@ export const SlideshowCanvas: React.FC<SlideshowCanvasProps> = ({
   };
 
   const dimActive = isNightDimActive(settings, now);
-  const featuredPhoto = slots[featuredIndex]?.photo || slots[0]?.photo || null;
   const outerPad = settings.gutterPx / 2;
 
   return (
@@ -1294,6 +1324,13 @@ export const SlideshowCanvas: React.FC<SlideshowCanvasProps> = ({
                 videoSoundEnabled={settings.videoSoundEnabled ?? false}
                 loopVideo={!playOnceAndSwap || pool.length <= 1}
                 onVideoEnded={handleVideoEnded}
+                showMetadata={settings.showMetadata}
+                metadataPosition={settings.metadataPosition ?? 'bottom-left'}
+                metadataStyle={settings.metadataStyle ?? 'hairline'}
+                metadataLayout={settings.metadataLayout ?? 'inline'}
+                metadataFields={settings.metadataFields}
+                galleries={galleries}
+                activeLabel={playable.label}
               />
             ))}
           </div>
@@ -1307,15 +1344,12 @@ export const SlideshowCanvas: React.FC<SlideshowCanvasProps> = ({
         style={{ opacity: dimActive ? settings.nightDimOpacity : 0 }}
       />
 
-      {/* Minimal corner overlays: clock, date, weather, photo metadata */}
+      {/* Minimal corner overlays: clock, date, weather */}
       {photos.length > 0 && (
         <DisplayOverlays
           settings={settings}
           weather={weather}
           now={now}
-          featuredPhoto={featuredPhoto}
-          galleries={galleries}
-          activeLabel={playable.label}
         />
       )}
 
