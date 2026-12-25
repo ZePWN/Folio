@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Check, ImageIcon, Search, Star, X } from 'lucide-react';
+import { Check, ImageIcon, Play, Search, Star, X } from 'lucide-react';
+import { isVideoItem } from '../../shared/types';
 import type { Gallery, PhotoItem } from '../../shared/types';
 
 interface EditGalleryModalProps {
@@ -193,12 +194,22 @@ export const EditGalleryModal: React.FC<EditGalleryModalProps> = ({
               <div className="aspect-[16/9] rounded-lg overflow-hidden bg-[#0a0a0c] border border-[#222226] relative">
                 {previewCover ? (
                   <>
-                    <img
-                      src={previewCover.url}
-                      alt={previewCover.title}
-                      referrerPolicy="no-referrer"
-                      className="w-full h-full object-cover"
-                    />
+                    {isVideoItem(previewCover) && !previewCover.posterUrl ? (
+                      <video
+                        src={previewCover.url}
+                        muted
+                        playsInline
+                        preload="metadata"
+                        className="w-full h-full object-cover"
+                      />
+                    ) : (
+                      <img
+                        src={previewCover.posterUrl || previewCover.url}
+                        alt={previewCover.title}
+                        referrerPolicy="no-referrer"
+                        className="w-full h-full object-cover"
+                      />
+                    )}
                     <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/80 via-black/35 to-transparent px-3 py-2">
                       <p className="text-xs text-[#f4f4f5] truncate">{previewCover.title}</p>
                     </div>
@@ -290,14 +301,34 @@ export const EditGalleryModal: React.FC<EditGalleryModalProps> = ({
                       }`}
                     >
                       <div className="relative aspect-[4/3] bg-[#08080a] overflow-hidden">
-                        <img
-                          src={photo.url}
-                          alt={photo.title}
-                          referrerPolicy="no-referrer"
-                          className={`w-full h-full object-cover transition-opacity duration-200 ${
-                            included ? 'opacity-100' : 'opacity-65 group-hover:opacity-90'
-                          }`}
-                        />
+                        {isVideoItem(photo) && !photo.posterUrl ? (
+                          <video
+                            src={photo.url}
+                            muted
+                            playsInline
+                            preload="metadata"
+                            className={`w-full h-full object-cover transition-opacity duration-200 ${
+                              included ? 'opacity-100' : 'opacity-65 group-hover:opacity-90'
+                            }`}
+                          />
+                        ) : (
+                          <img
+                            src={photo.posterUrl || photo.url}
+                            alt={photo.title}
+                            referrerPolicy="no-referrer"
+                            className={`w-full h-full object-cover transition-opacity duration-200 ${
+                              included ? 'opacity-100' : 'opacity-65 group-hover:opacity-90'
+                            }`}
+                          />
+                        )}
+                        {isVideoItem(photo) && (
+                          <span
+                            aria-hidden="true"
+                            className="pointer-events-none absolute bottom-2 right-2 h-6 w-6 rounded-full bg-black/70 border border-white/20 text-[#f4f4f5] flex items-center justify-center"
+                          >
+                            <Play className="w-3 h-3 fill-current ml-0.5" />
+                          </span>
+                        )}
 
                         {/* Membership indicator */}
                         <span

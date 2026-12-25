@@ -1,3 +1,4 @@
+import { isVideoItem } from '../shared/types';
 import type { AspectRatioMode, PhotoItem } from '../shared/types';
 
 export interface CellRect {
@@ -263,31 +264,38 @@ function scoreTemplateFit(
 ): number {
   if (pool.length === 0) return 0;
   const used = new Set<string>();
+  let usedVideo = false;
   let total = 0;
 
   for (const cell of template.cells) {
     const targetRatio = cellAspectRatio(cell, viewportW, viewportH);
     let bestScore = Infinity;
-    let bestId: string | null = null;
+    let bestPhoto: PhotoItem | null = null;
 
     for (const photo of pool) {
       if (used.has(photo.id)) continue;
+      if (usedVideo && isVideoItem(photo)) continue;
       const score = photoFrameScore(photo.aspectRatio || 1.5, targetRatio, options);
       if (score < bestScore) {
         bestScore = score;
-        bestId = photo.id;
+        bestPhoto = photo;
       }
     }
 
-    if (bestId === null) {
+    if (bestPhoto === null) {
       for (const photo of pool) {
+        if (usedVideo && isVideoItem(photo)) continue;
         const score = photoFrameScore(photo.aspectRatio || 1.5, targetRatio, options);
         if (score < bestScore) {
           bestScore = score;
+          bestPhoto = photo;
         }
       }
-    } else {
-      used.add(bestId);
+    }
+
+    if (bestPhoto) {
+      used.add(bestPhoto.id);
+      if (isVideoItem(bestPhoto)) usedVideo = true;
     }
 
     total += Number.isFinite(bestScore) ? bestScore : 0;
@@ -305,7 +313,11 @@ export function pickTemplate(
   pool?: PhotoItem[],
   aspectOptions: AspectMatchOptions = DEFAULT_ASPECT_MATCH_OPTIONS
 ): MagazineTemplate {
-  const effectiveMax = Math.min(Math.max(1, maxPanels), Math.max(1, photoCount));
+  const videoCount = pool ? pool.filter((p) => isVideoItem(p)).length : 0;
+  const imageCount = pool ? pool.length - videoCount : photoCount;
+  const maxDistinctMedia =
+    pool && pool.length > 0 ? imageCount + (videoCount > 0 ? 1 : 0) : photoCount;
+  const effectiveMax = Math.min(Math.max(1, maxPanels), Math.max(1, maxDistinctMedia));
   const orientation = viewportW >= viewportH ? 'landscape' : 'portrait';
 
   let candidates = CLEAN_TEMPLATES.filter((t) => t.cells.length <= effectiveMax);
@@ -369,10 +381,13 @@ export function pickBestPhotoForCell(
   pool: PhotoItem[],
   excludeIds: Set<string>,
   recentIds: Set<string> = new Set(),
-  aspectOptions: AspectMatchOptions = DEFAULT_ASPECT_MATCH_OPTIONS
+  aspectOptions: AspectMatchOptions = DEFAULT_ASPECT_MATCH_OPTIONS,
+  disallowVideos = false
 ): PhotoItem {
-  const available = pool.filter((p) => !excludeIds.has(p.id));
-  const source = available.length > 0 ? available : pool;
+  const filteredPool = disallowVideos ? pool.filter((p) => !isVideoItem(p)) : pool;
+  const workingPool = filteredPool.length > 0 ? filteredPool : pool;
+  const available = workingPool.filter((p) => !excludeIds.has(p.id));
+  const source = available.length > 0 ? available : workingPool;
   const fresh = source.filter((p) => !recentIds.has(p.id));
 
   // Matching disabled: pure shuffle variety from unshown photos first
@@ -435,6 +450,7 @@ export function buildMagazineSpread(
   aspectOptions: AspectMatchOptions = DEFAULT_ASPECT_MATCH_OPTIONS
 ): SpreadSlot[] {
   const usedInSpread = new Set<string>();
+  let hasVideoOnScreen = false;
   return template.cells.map((cell, idx) => {
     const targetRatio = cellAspectRatio(cell, viewportW, viewportH);
     const photo = pickBestPhotoForCell(
@@ -442,9 +458,13 @@ export function buildMagazineSpread(
       pool,
       usedInSpread,
       recentPhotoIds,
-      aspectOptions
+      aspectOptions,
+      hasVideoOnScreen
     );
     usedInSpread.add(photo.id);
+    if (isVideoItem(photo)) {
+      hasVideoOnScreen = true;
+    }
     return {
       cell,
       photo,
@@ -482,6 +502,13 @@ export function splitSlotToIntroducePanel(
 ): SplitResult | null {
   if (slots.length === 0 || pool.length <= slots.length) return null;
 
+  const hasVideoOnScreen = slots.some((s) => isVideoItem(s.photo));
+  const excludeIds = new Set(slots.map((s) => s.photo.id));
+  const waitingPhotos = pool.filter(
+    (p) => !excludeIds.has(p.id) && (!hasVideoOnScreen || !isVideoItem(p))
+  );
+  if (waitingPhotos.length === 0) return null;
+
   const eligible = slots
     .map((slot, idx) => {
       const pxW = slot.cell.w * viewportW;
@@ -497,9 +524,6 @@ export function splitSlotToIntroducePanel(
   // Prefer cropping a resting panel rather than one currently performing Ken Burns
   const preferred = eligible.filter((item) => item.idx !== avoidIndex);
   const candidates = preferred.length > 0 ? preferred : eligible;
-
-  const excludeIds = new Set(slots.map((s) => s.photo.id));
-  const waitingPhotos = pool.filter((p) => !excludeIds.has(p.id));
   const ratios = [0.46, 0.5, 0.54, 0.58];
 
   interface SplitPlan {
@@ -609,7 +633,8 @@ export function splitSlotToIntroducePanel(
     pool,
     excludeIds,
     recentPhotoIds,
-    aspectOptions
+    aspectOptions,
+    hasVideoOnScreen
   );
 
   const nextSlots: SpreadSlot[] = slots.map((s, idx) =>

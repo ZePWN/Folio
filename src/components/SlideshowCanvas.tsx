@@ -20,7 +20,7 @@ import {
   splitSlotToIntroducePanel,
 } from '../lib/layoutEngine';
 import type { AspectMatchOptions, SpreadSlot } from '../lib/layoutEngine';
-import { isNightDimActive, resolvePlayablePhotos } from '../shared/types';
+import { isNightDimActive, isVideoItem, resolvePlayablePhotos } from '../shared/types';
 import type {
   AppState,
   Gallery,
@@ -85,6 +85,59 @@ function getExitTransform(style: TransitionStyle, direction: 'left' | 'right' | 
   }
 }
 
+const MAX_VIDEO_PLAYBACK_SEC = 30;
+
+const VideoSlideLayer: React.FC<{
+  photo: PhotoItem;
+  paused: boolean;
+  exiting: boolean;
+  videoSoundEnabled: boolean;
+  onError: () => void;
+}> = ({ photo, paused, exiting, videoSoundEnabled, onError }) => {
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+
+  useEffect(() => {
+    const el = videoRef.current;
+    if (!el) return;
+    el.muted = !videoSoundEnabled;
+    if (paused || exiting) {
+      el.pause();
+      return;
+    }
+    const playPromise = el.play();
+    if (playPromise && typeof playPromise.catch === 'function') {
+      playPromise.catch(() => {
+        // Autoplay policy may block unmuted video before user gesture; fall back to muted playback
+        if (videoRef.current) {
+          videoRef.current.muted = true;
+          void videoRef.current.play().catch(() => {});
+        }
+      });
+    }
+  }, [paused, exiting, videoSoundEnabled, photo.url]);
+
+  return (
+    <video
+      ref={videoRef}
+      src={photo.url}
+      poster={photo.posterUrl}
+      autoPlay
+      loop
+      playsInline
+      muted={!videoSoundEnabled}
+      preload="auto"
+      onError={onError}
+      onTimeUpdate={(e) => {
+        const el = e.currentTarget;
+        if (el.currentTime >= MAX_VIDEO_PLAYBACK_SEC) {
+          el.currentTime = 0;
+        }
+      }}
+      className="w-full h-full object-cover select-none"
+    />
+  );
+};
+
 const MosaicPanel: React.FC<{
   slot: SpreadSlot;
   gutterPx: number;
@@ -95,6 +148,7 @@ const MosaicPanel: React.FC<{
   kenBurnsIntensity: number;
   kenBurnsDurationSec: number;
   paused: boolean;
+  videoSoundEnabled: boolean;
 }> = ({
   slot,
   gutterPx,
@@ -105,6 +159,7 @@ const MosaicPanel: React.FC<{
   kenBurnsIntensity,
   kenBurnsDurationSec,
   paused,
+  videoSoundEnabled,
 }) => {
   const [layers, setLayers] = useState<SlideLayer[]>([
     {
@@ -186,7 +241,7 @@ const MosaicPanel: React.FC<{
   // Engage one-way Ken Burns motion when this single panel holds focus.
   // Once engaged on a layer, kbSpec is never cleared so the outgoing image never snaps back.
   useEffect(() => {
-    if (!kenBurnsActive || paused || kenBurnsIntensity <= 0) return;
+    if (!kenBurnsActive || paused || kenBurnsIntensity <= 0 || isVideoItem(slot.photo)) return;
 
     const currentKey = `${slot.photo.id}-${slot.revision}`;
     const factor = Math.max(0, Math.min(1, kenBurnsIntensity / 100));
@@ -216,7 +271,14 @@ const MosaicPanel: React.FC<{
       cancelAnimationFrame(outerRaf);
       cancelAnimationFrame(innerRaf);
     };
-  }, [kenBurnsActive, paused, kenBurnsIntensity, kenBurnsDurationSec, slot.photo.id, slot.revision]);
+  }, [
+    kenBurnsActive,
+    paused,
+    kenBurnsIntensity,
+    kenBurnsDurationSec,
+    slot.photo,
+    slot.revision,
+  ]);
 
   const halfGutter = gutterPx / 2;
 
@@ -264,6 +326,20 @@ const MosaicPanel: React.FC<{
                     {layer.photo.title}
                   </span>
                 </div>
+              ) : isVideoItem(layer.photo) ? (
+                <VideoSlideLayer
+                  photo={layer.photo}
+                  paused={paused}
+                  exiting={layer.exiting}
+                  videoSoundEnabled={videoSoundEnabled}
+                  onError={() => {
+                    setFailedIds((prev) => {
+                      const next = new Set(prev);
+                      next.add(layer.photo.id);
+                      return next;
+                    });
+                  }}
+                />
               ) : (
                 <img
                   src={layer.photo.url}
@@ -337,9 +413,15 @@ export const SlideshowCanvas: React.FC<SlideshowCanvasProps> = ({
   const lastSwappedIdxRef = useRef<number>(-1);
   const hudTimerRef = useRef<number | null>(null);
   const handledCmdAtRef = useRef<number>(0);
+  const videoShownAtRef = useRef<{ key: string; at: number } | null>(null);
 
   const playable = useMemo(() => resolvePlayablePhotos(state, now), [state, now]);
   const pool = playable.photos;
+  const maxDistinctMedia = useMemo(() => {
+    const videoCount = pool.filter((p) => isVideoItem(p)).length;
+    const imageCount = pool.length - videoCount;
+    return pool.length > 0 ? imageCount + (videoCount > 0 ? 1 : 0) : 0;
+  }, [pool]);
   const poolKey = useMemo(
     () => `${playable.galleryId || 'all'}:${pool.map((p) => p.id).join(',')}`,
     [playable.galleryId, pool]
@@ -396,16 +478,25 @@ export const SlideshowCanvas: React.FC<SlideshowCanvasProps> = ({
   }, []);
 
   const chooseNextKenBurnsIndex = useCallback(
-    (slotCount: number, candidates: number[], allowQuietStill = true): number | null => {
-      if (!settings.kenBurns || settings.kenBurnsIntensity <= 0 || slotCount <= 0) {
+    (slotsList: SpreadSlot[], candidates: number[], allowQuietStill = true): number | null => {
+      if (!settings.kenBurns || settings.kenBurnsIntensity <= 0 || slotsList.length <= 0) {
+        return null;
+      }
+      const validPhotoCandidates = candidates.filter(
+        (i) => i >= 0 && i < slotsList.length && !isVideoItem(slotsList[i].photo)
+      );
+      const fallbackPhotoIndices = slotsList
+        .map((s, i) => (!isVideoItem(s.photo) ? i : -1))
+        .filter((i) => i >= 0);
+      const poolIndices =
+        validPhotoCandidates.length > 0 ? validPhotoCandidates : fallbackPhotoIndices;
+      if (poolIndices.length === 0) {
         return null;
       }
       // Leave ~38% of beats completely still so the flow feels calm and unhurried
       if (allowQuietStill && Math.random() < 0.38) {
         return null;
       }
-      const valid = candidates.filter((i) => i >= 0 && i < slotCount);
-      const poolIndices = valid.length > 0 ? valid : Array.from({ length: slotCount }, (_, i) => i);
       return poolIndices[Math.floor(Math.random() * poolIndices.length)];
     },
     [settings.kenBurns, settings.kenBurnsIntensity]
@@ -452,7 +543,7 @@ export const SlideshowCanvas: React.FC<SlideshowCanvasProps> = ({
       );
 
       const initialKb = chooseNextKenBurnsIndex(
-        nextSlots.length,
+        nextSlots,
         nextSlots.map((_, i) => i),
         animateFade // Start active on initial load, allow quiet spreads later
       );
@@ -495,7 +586,7 @@ export const SlideshowCanvas: React.FC<SlideshowCanvasProps> = ({
   const triggerSplitFrame = useCallback(
     (updateKenBurns = false): boolean => {
       const prev = slotsRef.current;
-      const effectiveMax = Math.min(Math.max(1, settings.maxPanels), Math.max(1, pool.length));
+      const effectiveMax = Math.min(Math.max(1, settings.maxPanels), Math.max(1, maxDistinctMedia));
       if (prev.length === 0 || prev.length >= effectiveMax || pool.length <= prev.length) {
         return false;
       }
@@ -527,14 +618,23 @@ export const SlideshowCanvas: React.FC<SlideshowCanvasProps> = ({
         const calmIndices = result.nextSlots
           .map((_, idx) => idx)
           .filter((idx) => idx !== result.insertedIndex && idx !== result.croppedIndex);
-        const nextKb = chooseNextKenBurnsIndex(result.nextSlots.length, calmIndices, true);
+        const nextKb = chooseNextKenBurnsIndex(result.nextSlots, calmIndices, true);
         kenBurnsIndexRef.current = nextKb;
         setKenBurnsIndex(nextKb);
       }
 
       return true;
     },
-    [pool, settings.maxPanels, viewport.w, viewport.h, recordRecent, chooseNextKenBurnsIndex, aspectOptions]
+    [
+      pool,
+      maxDistinctMedia,
+      settings.maxPanels,
+      viewport.w,
+      viewport.h,
+      recordRecent,
+      chooseNextKenBurnsIndex,
+      aspectOptions,
+    ]
   );
 
   const triggerMergeFrame = useCallback(
@@ -555,7 +655,7 @@ export const SlideshowCanvas: React.FC<SlideshowCanvasProps> = ({
       const calmIndices = result.nextSlots
         .map((_, idx) => idx)
         .filter((idx) => idx !== result.expandedIndex);
-      const nextKb = chooseNextKenBurnsIndex(result.nextSlots.length, calmIndices, true);
+      const nextKb = chooseNextKenBurnsIndex(result.nextSlots, calmIndices, true);
       kenBurnsIndexRef.current = nextKb;
       setKenBurnsIndex(nextKb);
       setFeaturedIndex(result.expandedIndex);
@@ -566,14 +666,27 @@ export const SlideshowCanvas: React.FC<SlideshowCanvasProps> = ({
   );
 
   const triggerSingleSwap = useCallback(
-    (allowDouble = true) => {
+    (allowDouble = true, forceIndex: number | null = null) => {
       const prev = slotsRef.current;
       if (pool.length <= 1 || prev.length === 0) return;
 
-      // Swap out the panel that just completed its Ken Burns glide, or pick a fresh slot on quiet beats
+      const videoIdx = prev.findIndex((s) => isVideoItem(s.photo));
+      const videoElapsedMs =
+        videoIdx >= 0 && videoShownAtRef.current
+          ? Date.now() - videoShownAtRef.current.at
+          : 0;
+      const videoDueForSwap =
+        videoIdx >= 0 &&
+        videoElapsedMs >= Math.min(29000, Math.max(settings.panelIntervalSec * 1000 - 300, 2500));
+
+      // Swap out the panel that just completed its Ken Burns glide, a video due for rotation, or a fresh slot
       let primaryIdx: number;
-      if (kenBurnsIndexRef.current !== null && kenBurnsIndexRef.current < prev.length) {
+      if (forceIndex !== null && forceIndex >= 0 && forceIndex < prev.length) {
+        primaryIdx = forceIndex;
+      } else if (kenBurnsIndexRef.current !== null && kenBurnsIndexRef.current < prev.length) {
         primaryIdx = kenBurnsIndexRef.current;
+      } else if (videoDueForSwap) {
+        primaryIdx = videoIdx;
       } else {
         const freshSlots = prev
           .map((_, idx) => idx)
@@ -585,7 +698,12 @@ export const SlideshowCanvas: React.FC<SlideshowCanvasProps> = ({
 
       // Periodically swap two panels at once (every ~3-4 swaps) when enough panels & photos exist
       let shouldDouble = false;
-      if (allowDouble && prev.length >= 2 && pool.length >= prev.length + 1) {
+      if (
+        forceIndex === null &&
+        allowDouble &&
+        prev.length >= 2 &&
+        pool.length >= prev.length + 1
+      ) {
         if (swapsUntilDoubleRef.current <= 1) {
           shouldDouble = true;
           swapsUntilDoubleRef.current = 3 + Math.floor(Math.random() * 2);
@@ -595,7 +713,15 @@ export const SlideshowCanvas: React.FC<SlideshowCanvasProps> = ({
       }
 
       const swapIndices = new Set<number>([primaryIdx]);
-      if (shouldDouble) {
+      // If a video has finished its interval while a Ken Burns photo is also swapping, retire it cleanly
+      if (
+        forceIndex === null &&
+        videoDueForSwap &&
+        videoIdx !== primaryIdx &&
+        (prev.length >= 3 || videoElapsedMs >= 24000)
+      ) {
+        swapIndices.add(videoIdx);
+      } else if (shouldDouble) {
         const otherCandidates = prev
           .map((_, idx) => idx)
           .filter((idx) => idx !== primaryIdx);
@@ -612,6 +738,11 @@ export const SlideshowCanvas: React.FC<SlideshowCanvasProps> = ({
       );
       const newlyAddedIds: string[] = [];
 
+      // Strictly enforce at most one video visible on screen across all unswapped and newly swapped panels
+      let hasVideoInNext = prev.some(
+        (s, idx) => !swapIndices.has(idx) && isVideoItem(s.photo)
+      );
+
       const nextSlots = prev.map((s, idx) => {
         if (!swapIndices.has(idx)) return s;
         const ratio = cellAspectRatio(s.cell, viewport.w, viewport.h);
@@ -620,8 +751,12 @@ export const SlideshowCanvas: React.FC<SlideshowCanvasProps> = ({
           pool,
           excludeIds,
           recentSet,
-          aspectOptions
+          aspectOptions,
+          hasVideoInNext
         );
+        if (isVideoItem(replacement)) {
+          hasVideoInNext = true;
+        }
         excludeIds.add(replacement.id);
         newlyAddedIds.push(replacement.id);
         revisionRef.current += 1;
@@ -638,13 +773,23 @@ export const SlideshowCanvas: React.FC<SlideshowCanvasProps> = ({
       setSlots(nextSlots);
       recordRecent(newlyAddedIds, Math.floor(pool.length * 0.65));
 
-      // Hand the single-frame Ken Burns baton to a calm, settled panel — or leave quiet (null)
-      const settledCandidates = prev
+      // Keep an untouched photo's Ken Burns glide undisturbed when a forced 30s video cap swap fires
+      if (
+        forceIndex !== null &&
+        kenBurnsIndexRef.current !== null &&
+        !swapIndices.has(kenBurnsIndexRef.current)
+      ) {
+        setFeaturedIndex(primaryIdx);
+        return;
+      }
+
+      // Hand the single-frame Ken Burns baton to a calm, settled photo panel — or leave quiet (null)
+      const settledCandidates = nextSlots
         .map((_, idx) => idx)
         .filter((idx) => !swapIndices.has(idx));
       const nextKbIdx = chooseNextKenBurnsIndex(
-        prev.length,
-        settledCandidates.length > 0 ? settledCandidates : [(primaryIdx + 1) % prev.length],
+        nextSlots,
+        settledCandidates.length > 0 ? settledCandidates : [(primaryIdx + 1) % nextSlots.length],
         true
       );
 
@@ -652,7 +797,15 @@ export const SlideshowCanvas: React.FC<SlideshowCanvasProps> = ({
       setKenBurnsIndex(nextKbIdx);
       setFeaturedIndex(primaryIdx);
     },
-    [pool, viewport.w, viewport.h, recordRecent, chooseNextKenBurnsIndex, aspectOptions]
+    [
+      pool,
+      settings.panelIntervalSec,
+      viewport.w,
+      viewport.h,
+      recordRecent,
+      chooseNextKenBurnsIndex,
+      aspectOptions,
+    ]
   );
 
   // Build initial spread or rebuild when library/maxPanels/active gallery changes
@@ -661,11 +814,43 @@ export const SlideshowCanvas: React.FC<SlideshowCanvasProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [poolKey, settings.maxPanels]);
 
+  // Track when the active video entered screen and enforce a hard 30s playback cap
+  const activeVideoKey = useMemo(() => {
+    const vid = slots.find((s) => isVideoItem(s.photo));
+    return vid ? `${vid.photo.id}-${vid.revision}` : null;
+  }, [slots]);
+
+  useEffect(() => {
+    if (!activeVideoKey) {
+      videoShownAtRef.current = null;
+      return;
+    }
+    if (!videoShownAtRef.current || videoShownAtRef.current.key !== activeVideoKey) {
+      videoShownAtRef.current = { key: activeVideoKey, at: Date.now() };
+    }
+    if (settings.paused || pool.length <= 1) return;
+
+    const elapsed = Date.now() - videoShownAtRef.current.at;
+    const remainingMs = Math.max(250, MAX_VIDEO_PLAYBACK_SEC * 1000 - elapsed);
+    const timer = window.setTimeout(() => {
+      if (settings.transitionMode === 'spread') {
+        triggerNewSpread(true);
+      } else {
+        const idx = slotsRef.current.findIndex((s) => isVideoItem(s.photo));
+        if (idx >= 0) {
+          triggerSingleSwap(false, idx);
+        }
+      }
+    }, remainingMs);
+
+    return () => window.clearTimeout(timer);
+  }, [activeVideoKey, settings.paused, settings.transitionMode, pool.length, triggerNewSpread, triggerSingleSwap]);
+
   // Mid-beat dynamic frame-crop introduction:
   // When e.g. 2 panels are visible and one is animating, occasionally crop the resting frame
   // midway through the glide to introduce a third image organically.
   useEffect(() => {
-    const effectiveMax = Math.min(Math.max(1, settings.maxPanels), Math.max(1, pool.length));
+    const effectiveMax = Math.min(Math.max(1, settings.maxPanels), Math.max(1, maxDistinctMedia));
     if (
       settings.paused ||
       settings.transitionMode === 'spread' ||
@@ -732,15 +917,15 @@ export const SlideshowCanvas: React.FC<SlideshowCanvasProps> = ({
       }
 
       // Quiet beat (no active Ken Burns): vary organically between stillness, frame-crop split, merge, or swap
-      const effectiveMax = Math.min(Math.max(1, settings.maxPanels), Math.max(1, pool.length));
+      const effectiveMax = Math.min(Math.max(1, settings.maxPanels), Math.max(1, maxDistinctMedia));
       const roll = Math.random();
 
       if (!lastBeatWasStillRef.current && roll < 0.22) {
         // Hold completely still with no transitions until the next beat
         lastBeatWasStillRef.current = true;
         const nextKb = chooseNextKenBurnsIndex(
-          slots.length,
-          slots.map((_, i) => i),
+          slotsRef.current,
+          slotsRef.current.map((_, i) => i),
           true
         );
         kenBurnsIndexRef.current = nextKb;
@@ -771,6 +956,7 @@ export const SlideshowCanvas: React.FC<SlideshowCanvasProps> = ({
     settings.spreadIntervalSec,
     settings.maxPanels,
     pool.length,
+    maxDistinctMedia,
     slots.length,
     triggerNewSpread,
     triggerSingleSwap,
@@ -883,7 +1069,7 @@ export const SlideshowCanvas: React.FC<SlideshowCanvasProps> = ({
             Folio
           </h1>
           <p className="text-sm text-[#a1a1aa] max-w-sm leading-relaxed mb-8">
-            Your gallery is currently empty. Upload photos, drop a ZIP archive, or connect Google Drive to begin the slideshow.
+            Your gallery is currently empty. Upload photos, short videos, drop a ZIP archive, or connect Google Drive to begin the slideshow.
           </p>
           <button
             onClick={(e) => {
@@ -926,12 +1112,22 @@ export const SlideshowCanvas: React.FC<SlideshowCanvasProps> = ({
                   className="w-full h-full overflow-hidden bg-[#0e0e10]"
                   style={{ borderRadius: `${settings.radiusPx}px` }}
                 >
-                  <img
-                    src={slot.photo.url}
-                    alt=""
-                    referrerPolicy="no-referrer"
-                    className="w-full h-full object-cover opacity-80"
-                  />
+                  {isVideoItem(slot.photo) && !slot.photo.posterUrl ? (
+                    <video
+                      src={slot.photo.url}
+                      muted
+                      playsInline
+                      preload="metadata"
+                      className="w-full h-full object-cover opacity-80"
+                    />
+                  ) : (
+                    <img
+                      src={slot.photo.posterUrl || slot.photo.url}
+                      alt=""
+                      referrerPolicy="no-referrer"
+                      className="w-full h-full object-cover opacity-80"
+                    />
+                  )}
                 </div>
               </div>
             ))}
@@ -947,6 +1143,7 @@ export const SlideshowCanvas: React.FC<SlideshowCanvasProps> = ({
                 kenBurnsActive={
                   settings.kenBurns &&
                   settings.kenBurnsIntensity > 0 &&
+                  !isVideoItem(slot.photo) &&
                   kenBurnsIndex !== null &&
                   idx === kenBurnsIndex % Math.max(1, slots.length)
                 }
@@ -957,6 +1154,7 @@ export const SlideshowCanvas: React.FC<SlideshowCanvasProps> = ({
                     : settings.panelIntervalSec + 0.8
                 }
                 paused={settings.paused}
+                videoSoundEnabled={settings.videoSoundEnabled ?? false}
               />
             ))}
           </div>

@@ -1,4 +1,5 @@
 import AdmZip from 'adm-zip';
+import { execFile } from 'child_process';
 import crypto from 'crypto';
 import dotenv from 'dotenv';
 import exifr from 'exifr';
@@ -9,6 +10,7 @@ import { imageSize } from 'image-size';
 import multer from 'multer';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import { promisify } from 'util';
 import { DEFAULT_SETTINGS } from './src/shared/types.ts';
 import type {
   AppState,
@@ -33,12 +35,17 @@ dotenv.config();
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
+const execFileAsync = promisify(execFile);
+
 const PORT = Number.parseInt(process.env.PORT || '3000', 10);
 const DATA_DIR = path.resolve(process.env.DATA_DIR || path.join(__dirname, 'data'));
 const UPLOAD_DIR = path.join(DATA_DIR, 'uploads');
+const TMP_DIR = path.join(DATA_DIR, 'tmp');
 const STATE_FILE = path.join(DATA_DIR, 'state.json');
 
 const ALLOWED_IMAGE_EXTENSIONS = new Set(['.jpg', '.jpeg', '.png', '.webp', '.gif', '.avif']);
+const ALLOWED_VIDEO_EXTENSIONS = new Set(['.mp4', '.mov', '.webm', '.m4v']);
+const ALLOWED_MEDIA_EXTENSIONS = new Set([...ALLOWED_IMAGE_EXTENSIONS, ...ALLOWED_VIDEO_EXTENSIONS]);
 const ALLOWED_MIME_TYPES = new Set([
   'image/jpeg',
   'image/jpg',
@@ -46,16 +53,21 @@ const ALLOWED_MIME_TYPES = new Set([
   'image/webp',
   'image/gif',
   'image/avif',
+  'video/mp4',
+  'video/quicktime',
+  'video/webm',
+  'video/x-m4v',
   'application/zip',
   'application/x-zip-compressed',
   'application/octet-stream',
 ]);
 
 const MAX_UPLOAD_FILES = 30;
-const MAX_SINGLE_FILE_BYTES = 50 * 1024 * 1024; // 50 MB
+const MAX_SINGLE_FILE_BYTES = 150 * 1024 * 1024; // 150 MB (allows raw clips before 30s trim)
 const MAX_ZIP_ENTRIES = 160;
-const MAX_ZIP_ENTRY_BYTES = 25 * 1024 * 1024; // 25 MB
-const MAX_ZIP_TOTAL_BYTES = 200 * 1024 * 1024; // 200 MB
+const MAX_ZIP_ENTRY_BYTES = 100 * 1024 * 1024; // 100 MB
+const MAX_ZIP_TOTAL_BYTES = 300 * 1024 * 1024; // 300 MB
+const MAX_VIDEO_DURATION_SEC = 30;
 
 interface StoredState {
   photos: PhotoItem[];
@@ -76,6 +88,7 @@ const weatherCache = new Map<string, { data: WeatherData; expiresAt: number }>()
 
 function ensureDirs(): void {
   fs.mkdirSync(UPLOAD_DIR, { recursive: true });
+  fs.mkdirSync(TMP_DIR, { recursive: true });
 }
 
 function readDimensionsSafe(buffer: Buffer, fallbackWidth = 1600, fallbackHeight = 1067) {
@@ -495,6 +508,7 @@ async function saveImageBuffer(
     filename: path.basename(originalName).slice(0, 180),
     title: titleFromFilename(originalName),
     url: `/api/uploads/${storedName}`,
+    mediaType: 'image',
     width,
     height,
     aspectRatio: Number((width / Math.max(height, 1)).toFixed(4)),
@@ -507,8 +521,274 @@ async function saveImageBuffer(
   return photo;
 }
 
-function safeUnlinkUpload(photoUrl: string): void {
-  if (!photoUrl.startsWith('/api/uploads/')) return;
+function isAllowedVideoSignature(buf: Buffer, ext: string): boolean {
+  if (buf.length < 12) return false;
+  if (ext === '.webm') {
+    return buf[0] === 0x1a && buf[1] === 0x45 && buf[2] === 0xdf && buf[3] === 0xa3;
+  }
+  if (ext === '.mp4' || ext === '.mov' || ext === '.m4v') {
+    const atom = buf.subarray(4, 8).toString('ascii');
+    return atom === 'ftyp' || atom === 'moov' || atom === 'wide' || atom === 'mdat' || atom === 'free';
+  }
+  return false;
+}
+
+function readFileHeader(filePath: string, bytes = 16): Buffer {
+  const fd = fs.openSync(filePath, 'r');
+  try {
+    const buf = Buffer.alloc(bytes);
+    const read = fs.readSync(fd, buf, 0, bytes, 0);
+    return buf.subarray(0, read);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+interface VideoProbeInfo {
+  width: number;
+  height: number;
+  durationSec: number;
+  codecName: string;
+}
+
+async function probeVideoSafe(filePath: string): Promise<VideoProbeInfo | null> {
+  try {
+    const { stdout } = await execFileAsync(
+      'ffprobe',
+      ['-v', 'error', '-print_format', 'json', '-show_format', '-show_streams', filePath],
+      { timeout: 15000, maxBuffer: 2 * 1024 * 1024 }
+    );
+    const parsed = JSON.parse(stdout) as {
+      streams?: Array<{
+        codec_type?: string;
+        codec_name?: string;
+        width?: number;
+        height?: number;
+        duration?: string;
+        tags?: { rotate?: string };
+        side_data_list?: Array<{ rotation?: number }>;
+      }>;
+      format?: { duration?: string };
+    };
+    const videoStream = parsed.streams?.find((s) => s.codec_type === 'video');
+    if (!videoStream || !videoStream.width || !videoStream.height) return null;
+
+    let width = Math.round(videoStream.width);
+    let height = Math.round(videoStream.height);
+    let rotation = 0;
+    if (videoStream.tags?.rotate) {
+      const r = Number.parseInt(videoStream.tags.rotate, 10);
+      if (Number.isFinite(r)) rotation = r;
+    } else if (Array.isArray(videoStream.side_data_list)) {
+      const rotEntry = videoStream.side_data_list.find((d) => typeof d.rotation === 'number');
+      if (rotEntry && typeof rotEntry.rotation === 'number') {
+        rotation = rotEntry.rotation;
+      }
+    }
+    if (Math.abs(rotation) % 180 === 90) {
+      [width, height] = [height, width];
+    }
+
+    const rawDur = Number.parseFloat(videoStream.duration || parsed.format?.duration || '0');
+    const durationSec = Number.isFinite(rawDur) && rawDur > 0 ? rawDur : 0;
+    return {
+      width: Math.max(1, width),
+      height: Math.max(1, height),
+      durationSec,
+      codecName: (videoStream.codec_name || '').toLowerCase(),
+    };
+  } catch (err) {
+    console.warn('ffprobe failed:', err instanceof Error ? err.message : err);
+    return null;
+  }
+}
+
+async function extractVideoPoster(
+  videoPath: string,
+  posterPath: string,
+  durationSec: number
+): Promise<boolean> {
+  const seekAttempts = [
+    Math.min(1, Math.max(0, durationSec > 0 ? durationSec / 3 : 0)).toFixed(2),
+    '0',
+  ];
+  for (const seek of seekAttempts) {
+    try {
+      await execFileAsync(
+        'ffmpeg',
+        [
+          '-y',
+          '-ss',
+          seek,
+          '-i',
+          videoPath,
+          '-frames:v',
+          '1',
+          '-q:v',
+          '4',
+          '-vf',
+          "scale='min(960,iw)':-2",
+          posterPath,
+        ],
+        { timeout: 25000, maxBuffer: 2 * 1024 * 1024 }
+      );
+      if (fs.existsSync(posterPath) && fs.statSync(posterPath).size > 0) {
+        return true;
+      }
+    } catch {
+      // Retry next seek position
+    }
+  }
+  return false;
+}
+
+async function saveVideoFile(
+  stagedPath: string,
+  originalName: string,
+  galleryIds: string[],
+  source: PhotoSource
+): Promise<{ item: PhotoItem; trimmed: boolean } | null> {
+  const ext = path.extname(originalName).toLowerCase();
+  if (!ALLOWED_VIDEO_EXTENSIONS.has(ext)) return null;
+  if (!fs.existsSync(stagedPath)) return null;
+
+  const header = readFileHeader(stagedPath, 16);
+  if (!isAllowedVideoSignature(header, ext)) return null;
+
+  const probe = await probeVideoSafe(stagedPath);
+  if (!probe) return null;
+
+  const id = `vid-${crypto.randomUUID()}`;
+  const needsTrim = probe.durationSec > MAX_VIDEO_DURATION_SEC + 0.25;
+  const keepWebm =
+    ext === '.webm' && (probe.codecName === 'vp8' || probe.codecName === 'vp9') && !needsTrim;
+  const outExt = keepWebm ? '.webm' : '.mp4';
+  const storedName = `${id}${outExt}`;
+  const posterName = `${id}-poster.jpg`;
+  const targetPath = path.resolve(UPLOAD_DIR, storedName);
+  const posterPath = path.resolve(UPLOAD_DIR, posterName);
+
+  if (
+    !targetPath.startsWith(UPLOAD_DIR + path.sep) ||
+    !posterPath.startsWith(UPLOAD_DIR + path.sep)
+  ) {
+    throw new Error('Invalid destination path');
+  }
+
+  try {
+    if (keepWebm) {
+      fs.copyFileSync(stagedPath, targetPath);
+    } else if (ext === '.mp4' && probe.codecName === 'h264' && !needsTrim) {
+      try {
+        await execFileAsync(
+          'ffmpeg',
+          ['-y', '-i', stagedPath, '-c', 'copy', '-movflags', '+faststart', targetPath],
+          { timeout: 60000, maxBuffer: 2 * 1024 * 1024 }
+        );
+      } catch {
+        fs.copyFileSync(stagedPath, targetPath);
+      }
+    } else {
+      try {
+        await execFileAsync(
+          'ffmpeg',
+          [
+            '-y',
+            '-i',
+            stagedPath,
+            '-t',
+            String(MAX_VIDEO_DURATION_SEC),
+            '-c:v',
+            'libx264',
+            '-preset',
+            'veryfast',
+            '-crf',
+            '23',
+            '-pix_fmt',
+            'yuv420p',
+            '-c:a',
+            'aac',
+            '-b:a',
+            '128k',
+            '-movflags',
+            '+faststart',
+            targetPath,
+          ],
+          { timeout: 120000, maxBuffer: 4 * 1024 * 1024 }
+        );
+      } catch {
+        await execFileAsync(
+          'ffmpeg',
+          [
+            '-y',
+            '-i',
+            stagedPath,
+            '-t',
+            String(MAX_VIDEO_DURATION_SEC),
+            '-c',
+            'copy',
+            '-movflags',
+            '+faststart',
+            targetPath,
+          ],
+          { timeout: 60000, maxBuffer: 4 * 1024 * 1024 }
+        );
+      }
+    }
+
+    if (!fs.existsSync(targetPath) || fs.statSync(targetPath).size === 0) {
+      return null;
+    }
+
+    const finalProbe = (await probeVideoSafe(targetPath)) || probe;
+    const finalDuration = Number(
+      Math.min(MAX_VIDEO_DURATION_SEC, Math.max(0.5, finalProbe.durationSec || probe.durationSec || 5)).toFixed(1)
+    );
+    const posterOk = await extractVideoPoster(targetPath, posterPath, finalDuration);
+    const stat = fs.statSync(targetPath);
+
+    const item: PhotoItem = {
+      id,
+      filename: path.basename(originalName).slice(0, 180),
+      title: titleFromFilename(originalName),
+      url: `/api/uploads/${storedName}`,
+      mediaType: 'video',
+      posterUrl: posterOk ? `/api/uploads/${posterName}` : undefined,
+      durationSec: finalDuration,
+      width: finalProbe.width,
+      height: finalProbe.height,
+      aspectRatio: Number((finalProbe.width / Math.max(finalProbe.height, 1)).toFixed(4)),
+      sizeBytes: stat.size,
+      source,
+      galleryIds,
+      uploadedAt: new Date().toISOString(),
+    };
+    return { item, trimmed: needsTrim };
+  } catch (err) {
+    console.warn('Video processing failed:', err instanceof Error ? err.message : err);
+    try {
+      if (fs.existsSync(targetPath)) fs.unlinkSync(targetPath);
+      if (fs.existsSync(posterPath)) fs.unlinkSync(posterPath);
+    } catch {
+      // ignore cleanup error
+    }
+    return null;
+  }
+}
+
+function safeUnlinkTmp(filePath: string | undefined): void {
+  if (!filePath) return;
+  const resolved = path.resolve(filePath);
+  if (!resolved.startsWith(TMP_DIR + path.sep)) return;
+  try {
+    if (fs.existsSync(resolved)) fs.unlinkSync(resolved);
+  } catch {
+    // ignore temp cleanup failure
+  }
+}
+
+function safeUnlinkUpload(photoUrl: string | undefined): void {
+  if (!photoUrl || !photoUrl.startsWith('/api/uploads/')) return;
   const filename = path.basename(photoUrl.slice('/api/uploads/'.length));
   if (!filename || filename.includes('..')) return;
   const resolved = path.resolve(UPLOAD_DIR, filename);
@@ -582,6 +862,9 @@ function sanitizeSettingsPatch(patch: Record<string, unknown>, current: DisplayS
   if (patch.kenBurnsIntensity !== undefined) {
     next.kenBurnsIntensity = Math.round(clampNum(patch.kenBurnsIntensity, 0, 100, current.kenBurnsIntensity));
   }
+  if (typeof patch.videoSoundEnabled === 'boolean') {
+    next.videoSoundEnabled = patch.videoSoundEnabled;
+  }
   if (patch.maxPanels !== undefined) {
     next.maxPanels = Math.round(clampNum(patch.maxPanels, 1, 5, current.maxPanels));
   }
@@ -642,7 +925,17 @@ function sanitizeSettingsPatch(patch: Record<string, unknown>, current: DisplayS
 }
 
 const upload = multer({
-  storage: multer.memoryStorage(),
+  storage: multer.diskStorage({
+    destination: (_req, _file, cb) => {
+      ensureDirs();
+      cb(null, TMP_DIR);
+    },
+    filename: (_req, file, cb) => {
+      const ext = path.extname(file.originalname).toLowerCase();
+      const safeExt = ALLOWED_MEDIA_EXTENSIONS.has(ext) || ext === '.zip' ? ext : '.bin';
+      cb(null, `up-${crypto.randomUUID()}${safeExt}`);
+    },
+  }),
   limits: {
     fileSize: MAX_SINGLE_FILE_BYTES,
     files: MAX_UPLOAD_FILES,
@@ -650,7 +943,7 @@ const upload = multer({
   fileFilter: (_req, file, cb) => {
     const ext = path.extname(file.originalname).toLowerCase();
     const isAllowed =
-      ALLOWED_IMAGE_EXTENSIONS.has(ext) ||
+      ALLOWED_MEDIA_EXTENSIONS.has(ext) ||
       ext === '.zip' ||
       ALLOWED_MIME_TYPES.has((file.mimetype || '').toLowerCase());
     if (!isAllowed) {
@@ -717,13 +1010,13 @@ async function startServer(): Promise<void> {
       return;
     }
     const ext = path.extname(safeName).toLowerCase();
-    if (!ALLOWED_IMAGE_EXTENSIONS.has(ext)) {
+    if (!ALLOWED_MEDIA_EXTENSIONS.has(ext)) {
       res.status(400).json({ error: 'Unsupported file type' });
       return;
     }
     const resolved = path.resolve(UPLOAD_DIR, safeName);
     if (!resolved.startsWith(UPLOAD_DIR + path.sep) || !fs.existsSync(resolved)) {
-      res.status(404).json({ error: 'Image not found' });
+      res.status(404).json({ error: 'Media not found' });
       return;
     }
     res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
@@ -905,56 +1198,90 @@ async function startServer(): Promise<void> {
 
     const added: PhotoItem[] = [];
     const skipped: string[] = [];
+    let trimmedCount = 0;
 
-    for (const file of files) {
-      const ext = path.extname(file.originalname).toLowerCase();
-      if (ext === '.zip') {
-        try {
-          const zip = new AdmZip(file.buffer);
-          const entries = zip.getEntries();
-          if (entries.length > MAX_ZIP_ENTRIES * 2) {
-            skipped.push(`${file.originalname} (archive has too many entries)`);
-            continue;
-          }
-          let extractedCount = 0;
-          let totalBytes = 0;
-          for (const entry of entries) {
-            if (entry.isDirectory) continue;
-            const entryName = entry.entryName;
-            if (entryName.includes('__MACOSX') || path.basename(entryName).startsWith('.')) {
+    try {
+      for (const file of files) {
+        const ext = path.extname(file.originalname).toLowerCase();
+        if (ext === '.zip') {
+          try {
+            const zip = new AdmZip(file.path);
+            const entries = zip.getEntries();
+            if (entries.length > MAX_ZIP_ENTRIES * 2) {
+              skipped.push(`${file.originalname} (archive has too many entries)`);
               continue;
             }
-            const entryExt = path.extname(entryName).toLowerCase();
-            if (!ALLOWED_IMAGE_EXTENSIONS.has(entryExt)) continue;
-            if (entry.header.size > MAX_ZIP_ENTRY_BYTES) {
-              skipped.push(`${path.basename(entryName)} (exceeds 25 MB limit)`);
-              continue;
+            let extractedCount = 0;
+            let totalBytes = 0;
+            for (const entry of entries) {
+              if (entry.isDirectory) continue;
+              const entryName = entry.entryName;
+              if (entryName.includes('__MACOSX') || path.basename(entryName).startsWith('.')) {
+                continue;
+              }
+              const entryExt = path.extname(entryName).toLowerCase();
+              if (!ALLOWED_MEDIA_EXTENSIONS.has(entryExt)) continue;
+              if (entry.header.size > MAX_ZIP_ENTRY_BYTES) {
+                skipped.push(`${path.basename(entryName)} (exceeds size limit)`);
+                continue;
+              }
+              if (extractedCount >= MAX_ZIP_ENTRIES || totalBytes + entry.header.size > MAX_ZIP_TOTAL_BYTES) {
+                skipped.push(`${path.basename(entryName)} (archive extraction limit reached)`);
+                break;
+              }
+              const buf = entry.getData();
+              totalBytes += buf.length;
+              if (ALLOWED_VIDEO_EXTENSIONS.has(entryExt)) {
+                const entryTmp = path.resolve(TMP_DIR, `zip-${crypto.randomUUID()}${entryExt}`);
+                if (!entryTmp.startsWith(TMP_DIR + path.sep)) continue;
+                try {
+                  fs.writeFileSync(entryTmp, buf);
+                  const savedVid = await saveVideoFile(entryTmp, path.basename(entryName), galleryIds, sourceParam);
+                  if (savedVid) {
+                    added.push(savedVid.item);
+                    if (savedVid.trimmed) trimmedCount += 1;
+                    extractedCount += 1;
+                  } else {
+                    skipped.push(path.basename(entryName));
+                  }
+                } finally {
+                  safeUnlinkTmp(entryTmp);
+                }
+              } else {
+                const saved = await saveImageBuffer(buf, path.basename(entryName), galleryIds, sourceParam);
+                if (saved) {
+                  added.push(saved);
+                  extractedCount += 1;
+                } else {
+                  skipped.push(path.basename(entryName));
+                }
+              }
             }
-            if (extractedCount >= MAX_ZIP_ENTRIES || totalBytes + entry.header.size > MAX_ZIP_TOTAL_BYTES) {
-              skipped.push(`${path.basename(entryName)} (archive extraction limit reached)`);
-              break;
-            }
-            const buf = entry.getData();
-            totalBytes += buf.length;
-            const saved = await saveImageBuffer(buf, path.basename(entryName), galleryIds, sourceParam);
-            if (saved) {
-              added.push(saved);
-              extractedCount += 1;
-            } else {
-              skipped.push(path.basename(entryName));
-            }
+          } catch (err) {
+            console.warn('ZIP extraction failed:', err);
+            skipped.push(`${file.originalname} (invalid zip archive)`);
           }
-        } catch (err) {
-          console.warn('ZIP extraction failed:', err);
-          skipped.push(`${file.originalname} (invalid zip archive)`);
-        }
-      } else {
-        const saved = await saveImageBuffer(file.buffer, file.originalname, galleryIds, sourceParam);
-        if (saved) {
-          added.push(saved);
+        } else if (ALLOWED_VIDEO_EXTENSIONS.has(ext)) {
+          const savedVid = await saveVideoFile(file.path, file.originalname, galleryIds, sourceParam);
+          if (savedVid) {
+            added.push(savedVid.item);
+            if (savedVid.trimmed) trimmedCount += 1;
+          } else {
+            skipped.push(file.originalname);
+          }
         } else {
-          skipped.push(file.originalname);
+          const buf = fs.readFileSync(file.path);
+          const saved = await saveImageBuffer(buf, file.originalname, galleryIds, sourceParam);
+          if (saved) {
+            added.push(saved);
+          } else {
+            skipped.push(file.originalname);
+          }
         }
+      }
+    } finally {
+      for (const file of files) {
+        safeUnlinkTmp(file.path);
       }
     }
 
@@ -965,6 +1292,7 @@ async function startServer(): Promise<void> {
 
     res.status(201).json({
       addedCount: added.length,
+      trimmedCount,
       added,
       skipped,
     });
@@ -1017,6 +1345,7 @@ async function startServer(): Promise<void> {
     const removed = state.photos.filter((p) => idSet.has(p.id));
     for (const photo of removed) {
       safeUnlinkUpload(photo.url);
+      safeUnlinkUpload(photo.posterUrl);
     }
     state.photos = state.photos.filter((p) => !idSet.has(p.id));
     persistAndBroadcast('library:updated', publicState());
@@ -1031,6 +1360,7 @@ async function startServer(): Promise<void> {
       return;
     }
     safeUnlinkUpload(target.url);
+    safeUnlinkUpload(target.posterUrl);
     state.photos = state.photos.filter((p) => p.id !== id);
     persistAndBroadcast('library:updated', publicState());
     res.json({ ok: true });

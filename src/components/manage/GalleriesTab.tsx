@@ -17,7 +17,13 @@ import {
   X,
 } from 'lucide-react';
 import { api } from '../../lib/api';
-import { classifyAspectRatio, formatBytes, resolveActiveScheduleRule } from '../../shared/types';
+import {
+  classifyAspectRatio,
+  formatBytes,
+  formatDuration,
+  isVideoItem,
+  resolveActiveScheduleRule,
+} from '../../shared/types';
 import type { DisplaySettings, Gallery, PhotoItem, PlaybackMode, ScheduleRule } from '../../shared/types';
 import { ConfirmModal } from '../ConfirmModal';
 import { EditGalleryModal } from './EditGalleryModal';
@@ -195,13 +201,22 @@ export const GalleriesTab: React.FC<GalleriesTabProps> = ({
       if (res.addedCount > 0) {
         const targetName = galleries.find((g) => g.id === uploadTargetGallery)?.name;
         const where = targetName ? ` to "${targetName}"` : '';
-        const extra = res.skipped.length > 0 ? ` (${res.skipped.length} skipped)` : '';
-        onToast(`Added ${res.addedCount} photo${res.addedCount === 1 ? '' : 's'}${where}${extra}.`);
+        const notes: string[] = [];
+        if (res.trimmedCount && res.trimmedCount > 0) {
+          notes.push(
+            `${res.trimmedCount} video${res.trimmedCount === 1 ? '' : 's'} trimmed to 30s`
+          );
+        }
+        if (res.skipped.length > 0) {
+          notes.push(`${res.skipped.length} skipped`);
+        }
+        const extra = notes.length > 0 ? ` (${notes.join(', ')})` : '';
+        onToast(`Added ${res.addedCount} item${res.addedCount === 1 ? '' : 's'}${where}${extra}.`);
       } else {
         onToast(
           res.skipped.length > 0
-            ? `No valid images added. Skipped: ${res.skipped.slice(0, 2).join(', ')}`
-            : 'No supported image files found.',
+            ? `No valid photos or videos added. Skipped: ${res.skipped.slice(0, 2).join(', ')}`
+            : 'No supported image or video files found.',
           'error'
         );
       }
@@ -494,16 +509,26 @@ export const GalleriesTab: React.FC<GalleriesTabProps> = ({
           >
             <div className="aspect-[16/9] bg-[#0a0a0c] overflow-hidden relative">
               {photos[0] ? (
-                <img
-                  src={photos[0].url}
-                  alt="All Photographs"
-                  referrerPolicy="no-referrer"
-                  className="w-full h-full object-cover"
-                />
+                isVideoItem(photos[0]) && !photos[0].posterUrl ? (
+                  <video
+                    src={photos[0].url}
+                    muted
+                    playsInline
+                    preload="metadata"
+                    className="w-full h-full object-cover"
+                  />
+                ) : (
+                  <img
+                    src={photos[0].posterUrl || photos[0].url}
+                    alt="All Photographs"
+                    referrerPolicy="no-referrer"
+                    className="w-full h-full object-cover"
+                  />
+                )
               ) : (
                 <div className="w-full h-full flex flex-col items-center justify-center gap-1.5 text-xs text-[#71717a]">
                   <ImageIcon className="w-5 h-5 text-[#52525b]" />
-                  <span>No photos uploaded yet</span>
+                  <span>No media uploaded yet</span>
                 </div>
               )}
             </div>
@@ -578,12 +603,22 @@ export const GalleriesTab: React.FC<GalleriesTabProps> = ({
               >
                 <div className="aspect-[16/9] bg-[#0a0a0c] overflow-hidden relative">
                   {cover ? (
-                    <img
-                      src={cover.url}
-                      alt={g.name}
-                      referrerPolicy="no-referrer"
-                      className="w-full h-full object-cover"
-                    />
+                    isVideoItem(cover) && !cover.posterUrl ? (
+                      <video
+                        src={cover.url}
+                        muted
+                        playsInline
+                        preload="metadata"
+                        className="w-full h-full object-cover"
+                      />
+                    ) : (
+                      <img
+                        src={cover.posterUrl || cover.url}
+                        alt={g.name}
+                        referrerPolicy="no-referrer"
+                        className="w-full h-full object-cover"
+                      />
+                    )
                   ) : (
                     <div className="w-full h-full flex items-center justify-center text-xs text-[#71717a]">
                       Empty collection
@@ -680,7 +715,7 @@ export const GalleriesTab: React.FC<GalleriesTabProps> = ({
                   : 'All Photographs'}
             </h2>
             <p className="text-sm text-[#a1a1aa] mt-0.5">
-              Upload new images or ZIP archives, inspect EXIF details, or organize photos across galleries.
+              Upload new photos, short videos, or ZIP archives, inspect EXIF details, or organize items across galleries.
             </p>
           </div>
 
@@ -733,12 +768,12 @@ export const GalleriesTab: React.FC<GalleriesTabProps> = ({
               <Upload className="w-4 h-4 text-[#e5a93b]" />
               <span>
                 {uploadTargetName
-                  ? `Upload photos or ZIP archives to ${uploadTargetName}`
-                  : 'Upload photos or ZIP archives'}
+                  ? `Upload photos, videos, or ZIP archives to ${uploadTargetName}`
+                  : 'Upload photos, videos, or ZIP archives'}
               </span>
             </div>
             <p className="text-sm text-[#a1a1aa] max-w-xl leading-relaxed">
-              Drop JPEG, PNG, WebP, GIF, AVIF images or ZIP folders. Dimensions and EXIF metadata are extracted automatically.
+              Drop JPEG, PNG, WebP, GIF, AVIF images, MP4/MOV/WebM videos (automatically trimmed to 30s), or ZIP folders.
             </p>
           </div>
 
@@ -761,7 +796,7 @@ export const GalleriesTab: React.FC<GalleriesTabProps> = ({
               ref={fileInputRef}
               type="file"
               multiple
-              accept="image/*,.zip"
+              accept="image/*,video/mp4,video/quicktime,video/webm,.mov,.m4v,.zip"
               className="hidden"
               onChange={(e) => {
                 if (e.target.files?.length) {
@@ -939,13 +974,32 @@ export const GalleriesTab: React.FC<GalleriesTabProps> = ({
                   }`}
                 >
                   <div className="relative aspect-[4/3] bg-[#09090b] overflow-hidden">
-                    <img
-                      src={photo.url}
-                      alt={photo.title}
-                      referrerPolicy="no-referrer"
-                      onClick={() => openPhotoEditor(photo)}
-                      className="w-full h-full object-cover cursor-pointer transition-transform duration-500 group-hover:scale-[1.03]"
-                    />
+                    {isVideoItem(photo) && !photo.posterUrl ? (
+                      <video
+                        src={photo.url}
+                        muted
+                        playsInline
+                        preload="metadata"
+                        onClick={() => openPhotoEditor(photo)}
+                        className="w-full h-full object-cover cursor-pointer transition-transform duration-500 group-hover:scale-[1.03]"
+                      />
+                    ) : (
+                      <img
+                        src={photo.posterUrl || photo.url}
+                        alt={photo.title}
+                        referrerPolicy="no-referrer"
+                        onClick={() => openPhotoEditor(photo)}
+                        className="w-full h-full object-cover cursor-pointer transition-transform duration-500 group-hover:scale-[1.03]"
+                      />
+                    )}
+                    {isVideoItem(photo) && (
+                      <span
+                        aria-hidden="true"
+                        className="pointer-events-none absolute bottom-2.5 right-2.5 h-7 w-7 rounded-full bg-black/70 border border-white/20 text-[#f4f4f5] flex items-center justify-center"
+                      >
+                        <Play className="w-3.5 h-3.5 fill-current ml-0.5" />
+                      </span>
+                    )}
                     <button
                       type="button"
                       aria-label={isSelected ? `Deselect ${photo.title}` : `Select ${photo.title}`}
@@ -969,7 +1023,17 @@ export const GalleriesTab: React.FC<GalleriesTabProps> = ({
                       {photo.title}
                     </button>
                     <div className="flex items-center gap-1.5 text-[12px] text-[#8e8e96] truncate">
-                      <span>{aspectLabel(photo.aspectRatio)}</span>
+                      {isVideoItem(photo) ? (
+                        <>
+                          <span className="text-[#d4d4d8]">Video</span>
+                          <span aria-hidden="true">·</span>
+                          <span className="font-[var(--font-mono)] text-[11px] tabular-nums">
+                            {photo.durationSec ? formatDuration(photo.durationSec) : '0:30'}
+                          </span>
+                        </>
+                      ) : (
+                        <span>{aspectLabel(photo.aspectRatio)}</span>
+                      )}
                       <span aria-hidden="true">·</span>
                       <span className="font-[var(--font-mono)] text-[11px] tabular-nums">
                         {photo.width}×{photo.height}
@@ -1133,22 +1197,35 @@ export const GalleriesTab: React.FC<GalleriesTabProps> = ({
             onClick={(e) => e.stopPropagation()}
           >
             <div className="bg-[#08080a] flex items-center justify-center min-h-[240px]">
-              <img
-                src={editingPhoto.url}
-                alt={editingPhoto.title}
-                referrerPolicy="no-referrer"
-                className="w-full h-full max-h-[460px] object-contain"
-              />
+              {isVideoItem(editingPhoto) ? (
+                <video
+                  src={editingPhoto.url}
+                  poster={editingPhoto.posterUrl}
+                  controls
+                  playsInline
+                  className="w-full h-full max-h-[460px] object-contain"
+                />
+              ) : (
+                <img
+                  src={editingPhoto.url}
+                  alt={editingPhoto.title}
+                  referrerPolicy="no-referrer"
+                  className="w-full h-full max-h-[460px] object-contain"
+                />
+              )}
             </div>
 
             <div className="p-6 flex flex-col gap-5">
               <div className="flex items-start justify-between gap-4">
                 <div>
                   <h3 className="font-[var(--font-display)] text-lg font-medium text-[#f4f4f5]">
-                    Edit Photograph
+                    {isVideoItem(editingPhoto) ? 'Edit Video' : 'Edit Photograph'}
                   </h3>
                   <p className="text-xs text-[#71717a] mt-0.5 truncate max-w-[240px]">
                     {editingPhoto.filename}
+                    {isVideoItem(editingPhoto) && editingPhoto.durationSec
+                      ? ` · ${formatDuration(editingPhoto.durationSec)}`
+                      : ''}
                   </p>
                 </div>
                 <button

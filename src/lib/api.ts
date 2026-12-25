@@ -22,6 +22,7 @@ export function normalizeAppState(state: AppState): AppState {
     photos: state.photos.map((photo) => ({
       ...photo,
       url: resolveAppUrl(photo.url),
+      posterUrl: photo.posterUrl ? resolveAppUrl(photo.posterUrl) : undefined,
     })),
   };
 }
@@ -95,7 +96,12 @@ export const api = {
     }
     form.append('galleryIds', JSON.stringify(galleryIds));
     form.append('source', source);
-    return jsonRequest<{ addedCount: number; added: PhotoItem[]; skipped: string[] }>('/api/upload', {
+    return jsonRequest<{
+      addedCount: number;
+      trimmedCount?: number;
+      added: PhotoItem[];
+      skipped: string[];
+    }>('/api/upload', {
       method: 'POST',
       body: form,
     });

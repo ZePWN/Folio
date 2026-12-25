@@ -1,4 +1,5 @@
 export type PhotoSource = 'sample' | 'upload' | 'drive';
+export type MediaType = 'image' | 'video';
 
 export interface PhotoExif {
   camera?: string;
@@ -16,6 +17,9 @@ export interface PhotoItem {
   filename: string;
   title: string;
   url: string;
+  mediaType?: MediaType;
+  posterUrl?: string;
+  durationSec?: number;
   width: number;
   height: number;
   aspectRatio: number;
@@ -63,6 +67,7 @@ export interface DisplaySettings {
   transitionDurationMs: number;
   kenBurns: boolean;
   kenBurnsIntensity: number; // 0..100
+  videoSoundEnabled: boolean;
   maxPanels: number;
   gutterPx: number;
   radiusPx: number;
@@ -147,6 +152,7 @@ export const DEFAULT_SETTINGS: DisplaySettings = {
   transitionDurationMs: 1100,
   kenBurns: true,
   kenBurnsIntensity: 45,
+  videoSoundEnabled: false,
   maxPanels: 4,
   gutterPx: 8,
   radiusPx: 4,
@@ -284,4 +290,16 @@ export function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(0)} KB`;
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+export function isVideoItem(item: Pick<PhotoItem, 'mediaType'> | null | undefined): boolean {
+  return item?.mediaType === 'video';
+}
+
+export function formatDuration(seconds?: number): string {
+  if (typeof seconds !== 'number' || !Number.isFinite(seconds) || seconds <= 0) return '0:00';
+  const total = Math.max(1, Math.round(seconds));
+  const mins = Math.floor(total / 60);
+  const secs = total % 60;
+  return `${mins}:${String(secs).padStart(2, '0')}`;
 }

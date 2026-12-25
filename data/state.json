@@ -1,0 +1,274 @@
+{
+  "photos": [
+    {
+      "id": "sample-nordic-concrete",
+      "filename": "gallery_nordic_concrete_1798064381400.jpg",
+      "title": "North Atrium, Late Sun",
+      "url": "/src/assets/images/gallery_nordic_concrete_1798064381400.jpg",
+      "width": 1376,
+      "height": 768,
+      "aspectRatio": 1.7917,
+      "sizeBytes": 805752,
+      "source": "sample",
+      "galleryIds": [
+        "gal-architecture"
+      ],
+      "uploadedAt": "2026-12-25T19:29:12.997Z",
+      "exif": {
+        "camera": "Leica M11",
+        "lens": "Summilux-M 35mm f/1.4",
+        "focalLength": "35mm",
+        "aperture": "f/8",
+        "shutterSpeed": "1/250s",
+        "iso": "64",
+        "dateTaken": "2026-09-14",
+        "location": "Humlebaek, Denmark"
+      }
+    },
+    {
+      "id": "sample-coastal-mist",
+      "filename": "gallery_coastal_mist_1798064380862.jpg",
+      "title": "Basalt Sea Cliffs in Fog",
+      "url": "/src/assets/images/gallery_coastal_mist_1798064380862.jpg",
+      "width": 1200,
+      "height": 896,
+      "aspectRatio": 1.3393,
+      "sizeBytes": 659925,
+      "source": "sample",
+      "galleryIds": [
+        "gal-horizons"
+      ],
+      "uploadedAt": "2026-12-25T19:29:12.997Z",
+      "exif": {
+        "camera": "Hasselblad X2D 100C",
+        "lens": "XCD 55mm f/2.5V",
+        "focalLength": "55mm",
+        "aperture": "f/11",
+        "shutterSpeed": "2.5s",
+        "iso": "64",
+        "dateTaken": "2026-10-03",
+        "location": "Reykjanes, Iceland"
+      }
+    },
+    {
+      "id": "sample-ceramic-study",
+      "filename": "gallery_ceramic_study_1798064381106.jpg",
+      "title": "Stoneware & Limestone Plinth",
+      "url": "/src/assets/images/gallery_ceramic_study_1798064381106.jpg",
+      "width": 896,
+      "height": 1200,
+      "aspectRatio": 0.7467,
+      "sizeBytes": 736858,
+      "source": "sample",
+      "galleryIds": [
+        "gal-studies"
+      ],
+      "uploadedAt": "2026-12-25T19:29:12.997Z",
+      "exif": {
+        "camera": "Fujifilm GFX 100S",
+        "lens": "GF 80mm f/1.7 R WR",
+        "focalLength": "80mm",
+        "aperture": "f/4",
+        "shutterSpeed": "1/125s",
+        "iso": "100",
+        "dateTaken": "2026-08-22",
+        "location": "Kyoto, Japan"
+      }
+    },
+    {
+      "id": "sample-monochrome-stairs",
+      "filename": "gallery_monochrome_stairs_1798064380789.jpg",
+      "title": "Oculus Spiral",
+      "url": "/src/assets/images/gallery_monochrome_stairs_1798064380789.jpg",
+      "width": 1024,
+      "height": 1024,
+      "aspectRatio": 1,
+      "sizeBytes": 746347,
+      "source": "sample",
+      "galleryIds": [
+        "gal-architecture",
+        "gal-studies"
+      ],
+      "uploadedAt": "2026-12-25T19:29:12.997Z",
+      "exif": {
+        "camera": "Leica M11 Monochrom",
+        "lens": "Super-Elmar-M 21mm f/3.4",
+        "focalLength": "21mm",
+        "aperture": "f/5.6",
+        "shutterSpeed": "1/500s",
+        "iso": "125",
+        "dateTaken": "2026-07-19",
+        "location": "Basel, Switzerland"
+      }
+    },
+    {
+      "id": "sample-cypress-dusk",
+      "filename": "gallery_cypress_dusk_1798064381882.jpg",
+      "title": "Cypress Ridge at Twilight",
+      "url": "/src/assets/images/gallery_cypress_dusk_1798064381882.jpg",
+      "width": 768,
+      "height": 1376,
+      "aspectRatio": 0.5581,
+      "sizeBytes": 681025,
+      "source": "sample",
+      "galleryIds": [
+        "gal-horizons"
+      ],
+      "uploadedAt": "2026-12-25T19:29:12.997Z",
+      "exif": {
+        "camera": "Pentax 67II",
+        "lens": "105mm f/2.4",
+        "focalLength": "105mm",
+        "aperture": "f/4",
+        "shutterSpeed": "1/60s",
+        "iso": "400",
+        "dateTaken": "2026-06-11",
+        "location": "Val d’Orcia, Italy"
+      }
+    },
+    {
+      "id": "sample-desert-dune",
+      "filename": "gallery_desert_dune_1798064382989.jpg",
+      "title": "Ochre Crest, First Light",
+      "url": "/src/assets/images/gallery_desert_dune_1798064382989.jpg",
+      "width": 1264,
+      "height": 848,
+      "aspectRatio": 1.4906,
+      "sizeBytes": 680798,
+      "source": "sample",
+      "galleryIds": [
+        "gal-horizons"
+      ],
+      "uploadedAt": "2026-12-25T19:29:12.997Z",
+      "exif": {
+        "camera": "Hasselblad X2D 100C",
+        "lens": "XCD 90mm f/2.5V",
+        "focalLength": "90mm",
+        "aperture": "f/8",
+        "shutterSpeed": "1/400s",
+        "iso": "64",
+        "dateTaken": "2026-05-08",
+        "location": "Sossusvlei, Namibia"
+      }
+    }
+  ],
+  "galleries": [
+    {
+      "id": "gal-architecture",
+      "name": "Architectural Light",
+      "description": "Quiet concrete volumes, sunlit geometry, and sculptural form.",
+      "createdAt": "2026-12-25T19:29:12.997Z",
+      "coverPhotoId": "sample-nordic-concrete"
+    },
+    {
+      "id": "gal-horizons",
+      "name": "Quiet Horizons",
+      "description": "Atmospheric coasts, dusk ridges, and minimalist desert contours.",
+      "createdAt": "2026-12-25T19:29:12.997Z",
+      "coverPhotoId": "sample-coastal-mist"
+    },
+    {
+      "id": "gal-studies",
+      "name": "Material Studies",
+      "description": "Tactile stoneware, deep shadows, and silver-gelatin contrast.",
+      "createdAt": "2026-12-25T19:29:12.997Z",
+      "coverPhotoId": "sample-ceramic-study"
+    }
+  ],
+  "schedules": [
+    {
+      "id": "sched-morning",
+      "galleryId": "gal-architecture",
+      "label": "Morning Architecture",
+      "daysOfWeek": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6
+      ],
+      "startTime": "07:00",
+      "endTime": "17:00",
+      "enabled": true
+    },
+    {
+      "id": "sched-evening",
+      "galleryId": "gal-horizons",
+      "label": "Evening Horizons",
+      "daysOfWeek": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6
+      ],
+      "startTime": "17:00",
+      "endTime": "23:00",
+      "enabled": true
+    },
+    {
+      "id": "sched-late",
+      "galleryId": "gal-studies",
+      "label": "Night Material Studies",
+      "daysOfWeek": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6
+      ],
+      "startTime": "23:00",
+      "endTime": "07:00",
+      "enabled": true
+    }
+  ],
+  "settings": {
+    "playbackMode": "shuffle_all",
+    "activeGalleryId": null,
+    "paused": false,
+    "panelIntervalSec": 8,
+    "spreadIntervalSec": 26,
+    "transitionMode": "mixed",
+    "transitionStyle": "slide_fade",
+    "transitionDurationMs": 1100,
+    "kenBurns": true,
+    "kenBurnsIntensity": 45,
+    "videoSoundEnabled": false,
+    "maxPanels": 4,
+    "gutterPx": 8,
+    "radiusPx": 4,
+    "aspectRatioMatch": true,
+    "aspectRatioMode": "balanced",
+    "showClock": true,
+    "clock24h": true,
+    "showDate": true,
+    "clockPosition": "bottom-left",
+    "showWeather": true,
+    "weatherUnit": "C",
+    "weatherCity": "Copenhagen",
+    "weatherLat": 55.6761,
+    "weatherLon": 12.5683,
+    "weatherPosition": "bottom-right",
+    "showMetadata": true,
+    "metadataPosition": "top-left",
+    "metadataFields": [
+      "title",
+      "gallery",
+      "exposure"
+    ],
+    "showCornerSettings": true,
+    "nightDimEnabled": false,
+    "nightDimStart": "22:30",
+    "nightDimEnd": "06:30",
+    "nightDimOpacity": 0.48,
+    "pixelShiftEnabled": true,
+    "pixelShiftIntervalSec": 120
+  },
+  "version": 5
+}

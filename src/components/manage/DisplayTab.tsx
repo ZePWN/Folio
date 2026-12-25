@@ -208,15 +208,27 @@ export const DisplayTab: React.FC<DisplayTabProps> = ({
             );
           })}
 
-          <label className="ml-auto inline-flex items-center gap-2.5 text-sm text-[#e4e4e7] cursor-pointer">
-            <input
-              type="checkbox"
-              checked={settings.kenBurns}
-              onChange={(e) => void onUpdateSettings({ kenBurns: e.target.checked })}
-              className="h-4 w-4 accent-[#e5a93b]"
-            />
-            <span>Ken Burns motion (one frame at a time)</span>
-          </label>
+          <div className="ml-auto flex flex-wrap items-center gap-x-6 gap-y-2">
+            <label className="inline-flex items-center gap-2.5 text-sm text-[#e4e4e7] cursor-pointer">
+              <input
+                type="checkbox"
+                checked={settings.kenBurns}
+                onChange={(e) => void onUpdateSettings({ kenBurns: e.target.checked })}
+                className="h-4 w-4 accent-[#e5a93b]"
+              />
+              <span>Ken Burns motion (one frame at a time)</span>
+            </label>
+
+            <label className="inline-flex items-center gap-2.5 text-sm text-[#e4e4e7] cursor-pointer">
+              <input
+                type="checkbox"
+                checked={settings.videoSoundEnabled ?? false}
+                onChange={(e) => void onUpdateSettings({ videoSoundEnabled: e.target.checked })}
+                className="h-4 w-4 accent-[#e5a93b]"
+              />
+              <span>Video sound (off by default)</span>
+            </label>
+          </div>
         </div>
 
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-8 pt-2">
