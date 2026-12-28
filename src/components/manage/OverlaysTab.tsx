@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { CloudSun, Moon, Search } from 'lucide-react';
 import { api } from '../../lib/api';
 import { PhotoMetadataCaption } from '../PhotoMetadataCaption';
+import { KioskSettingsPanel } from './KioskSettingsPanel';
 import type {
   CityResult,
   DisplaySettings,
@@ -15,9 +16,13 @@ import type {
   WeatherData,
 } from '../../shared/types';
 
+export type OverlaysSubTabId = 'overlays' | 'kiosk';
+
 interface OverlaysTabProps {
   settings: DisplaySettings;
   weather: WeatherData | null;
+  subTab: OverlaysSubTabId;
+  onSubTabChange: (sub: OverlaysSubTabId) => void;
   onUpdateSettings: (patch: Partial<DisplaySettings>) => Promise<void>;
   onToast: (message: string, tone?: 'neutral' | 'error') => void;
 }
@@ -139,6 +144,8 @@ function CornerSelect({
 export const OverlaysTab: React.FC<OverlaysTabProps> = ({
   settings,
   weather,
+  subTab,
+  onSubTabChange,
   onUpdateSettings,
   onToast,
 }) => {
@@ -201,7 +208,48 @@ export const OverlaysTab: React.FC<OverlaysTabProps> = ({
   };
 
   return (
-    <div className="space-y-12">
+    <div className="space-y-10">
+      {/* Overlays / Kiosk sub-tab bar */}
+      <div className="flex flex-wrap items-center justify-between gap-4 border-b border-[#222226] pb-4">
+        <div className="inline-flex rounded-lg bg-[#141416] border border-[#262629] p-0.5">
+          <button
+            type="button"
+            onClick={() => onSubTabChange('overlays')}
+            className={`px-4 py-1.5 text-xs rounded-md transition-colors cursor-pointer ${
+              subTab === 'overlays'
+                ? 'bg-[#e5a93b] text-[#0b0b0c] font-medium'
+                : 'text-[#a1a1aa] hover:text-[#f4f4f5]'
+            }`}
+          >
+            Overlays &amp; Care
+          </button>
+          <button
+            type="button"
+            onClick={() => onSubTabChange('kiosk')}
+            className={`px-4 py-1.5 text-xs rounded-md transition-colors cursor-pointer ${
+              subTab === 'kiosk'
+                ? 'bg-[#e5a93b] text-[#0b0b0c] font-medium'
+                : 'text-[#a1a1aa] hover:text-[#f4f4f5]'
+            }`}
+          >
+            Kiosk &amp; Nest
+          </button>
+        </div>
+        <span className="text-xs text-[#71717a]">
+          {subTab === 'kiosk'
+            ? 'Controls, low-RAM transitions, Nest auto-detection, and cache pre-warming'
+            : 'Clock, weather, per-photo EXIF captions, and OLED display care'}
+        </span>
+      </div>
+
+      {subTab === 'kiosk' ? (
+        <KioskSettingsPanel
+          settings={settings}
+          onUpdateSettings={onUpdateSettings}
+          onToast={onToast}
+        />
+      ) : (
+        <div className="space-y-12">
       {/* Clock & Date */}
       <section className="space-y-5">
         <div className="flex items-start justify-between gap-4">
@@ -691,6 +739,8 @@ export const OverlaysTab: React.FC<OverlaysTabProps> = ({
           </div>
         </div>
       </section>
+        </div>
+      )}
     </div>
   );
 };

@@ -10,6 +10,7 @@ import {
   SkipForward,
   Upload,
 } from 'lucide-react';
+import { resolveAppUrl } from '../lib/api';
 import {
   buildMagazineSpread,
   cellAspectRatio,
@@ -44,6 +45,8 @@ interface SlideshowCanvasProps {
   onSelectGallery: (galleryId: string | null) => void;
   lastCommand: { command: RemoteCommandType; at: number } | null;
   kioskMode?: boolean;
+  nestMode?: boolean;
+  managerOpen?: boolean;
 }
 
 interface KenBurnsSpec {
@@ -98,15 +101,31 @@ const VideoSlideLayer: React.FC<{
   exiting: boolean;
   videoSoundEnabled: boolean;
   loopVideo: boolean;
+  nestMode?: boolean;
   onEnded: () => void;
   onError: () => void;
-}> = ({ photo, paused, exiting, videoSoundEnabled, loopVideo, onEnded, onError }) => {
+}> = ({ photo, paused, exiting, videoSoundEnabled, loopVideo, nestMode = false, onEnded, onError }) => {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const endedTriggeredRef = useRef(false);
 
   useEffect(() => {
     endedTriggeredRef.current = false;
   }, [photo.url, loopVideo]);
+
+  // Explicitly release Chromium hardware/software video decoder buffers on unmount (critical on 1 GB Nest Hub)
+  useEffect(() => {
+    return () => {
+      const el = videoRef.current;
+      if (!el) return;
+      try {
+        el.pause();
+        el.removeAttribute('src');
+        el.load();
+      } catch {
+        // ignore cleanup error
+      }
+    };
+  }, []);
 
   useEffect(() => {
     const el = videoRef.current;
@@ -143,7 +162,7 @@ const VideoSlideLayer: React.FC<{
       loop={loopVideo}
       playsInline
       muted={!videoSoundEnabled}
-      preload="auto"
+      preload={nestMode ? 'metadata' : 'auto'}
       onError={onError}
       onEnded={fireEndedOnce}
       onTimeUpdate={(e) => {
@@ -182,6 +201,9 @@ const MosaicPanel: React.FC<{
   metadataFields: MetadataField[];
   galleries: Gallery[];
   activeLabel: string;
+  nestMode?: boolean;
+  simpleTransitions?: boolean;
+  hiddenAndUnloaded?: boolean;
 }> = ({
   slot,
   gutterPx,
@@ -202,6 +224,9 @@ const MosaicPanel: React.FC<{
   metadataFields,
   galleries,
   activeLabel,
+  nestMode = false,
+  simpleTransitions = false,
+  hiddenAndUnloaded = false,
 }) => {
   const [layers, setLayers] = useState<SlideLayer[]>([
     {
@@ -240,6 +265,43 @@ const MosaicPanel: React.FC<{
     if (incomingKey === activeKeyRef.current) return;
     activeKeyRef.current = incomingKey;
 
+    if (simpleTransitions) {
+      // Low-RAM fade-through-black: unmount old bitmap before decoding new one so RAM never doubles
+      const fadeOutMs = Math.min(260, Math.max(120, Math.round(transitionDurationMs * 0.3)));
+      let innerRaf = 0;
+      let outerRaf = 0;
+
+      setLayers((prev) => prev.map((layer) => ({ ...layer, entering: false, exiting: true })));
+
+      const swapTimer = window.setTimeout(() => {
+        setLayers([
+          {
+            key: incomingKey,
+            photo: slot.photo,
+            entering: true,
+            exiting: false,
+            direction: slot.direction,
+            kbSpec: null,
+          },
+        ]);
+        outerRaf = requestAnimationFrame(() => {
+          innerRaf = requestAnimationFrame(() => {
+            setLayers((prev) =>
+              prev.map((layer) =>
+                layer.key === incomingKey ? { ...layer, entering: false } : layer
+              )
+            );
+          });
+        });
+      }, fadeOutMs);
+
+      return () => {
+        window.clearTimeout(swapTimer);
+        cancelAnimationFrame(outerRaf);
+        cancelAnimationFrame(innerRaf);
+      };
+    }
+
     setLayers((prev) => {
       const latest = prev[prev.length - 1];
       const next: SlideLayer[] = [];
@@ -271,14 +333,14 @@ const MosaicPanel: React.FC<{
 
     const cleanup = window.setTimeout(() => {
       setLayers((prev) => prev.filter((layer) => !layer.exiting || layer.key === incomingKey));
-    }, transitionDurationMs + 140);
+    }, transitionDurationMs + (nestMode ? 40 : 140));
 
     return () => {
       cancelAnimationFrame(outerRaf);
       cancelAnimationFrame(innerRaf);
       window.clearTimeout(cleanup);
     };
-  }, [slot.photo, slot.revision, slot.direction, transitionDurationMs]);
+  }, [slot.photo, slot.revision, slot.direction, transitionDurationMs, nestMode, simpleTransitions]);
 
   // Engage one-way Ken Burns motion when this single panel holds focus.
   // Once engaged on a layer, kbSpec is never cleared so the outgoing image never snaps back.
@@ -326,7 +388,7 @@ const MosaicPanel: React.FC<{
 
   return (
     <div
-      className="absolute z-10 bg-[#050505] will-change-transform"
+      className={`absolute z-10 bg-[#050505] ${nestMode || simpleTransitions ? '' : 'will-change-transform'}`}
       style={{
         left: `${slot.cell.x * 100}%`,
         top: `${slot.cell.y * 100}%`,
@@ -334,7 +396,9 @@ const MosaicPanel: React.FC<{
         height: `${slot.cell.h * 100}%`,
         padding: `${halfGutter}px`,
         boxSizing: 'border-box',
-        transition: `left ${transitionDurationMs}ms cubic-bezier(0.22, 1, 0.36, 1), top ${transitionDurationMs}ms cubic-bezier(0.22, 1, 0.36, 1), width ${transitionDurationMs}ms cubic-bezier(0.22, 1, 0.36, 1), height ${transitionDurationMs}ms cubic-bezier(0.22, 1, 0.36, 1)`,
+        transition: simpleTransitions
+          ? 'none'
+          : `left ${transitionDurationMs}ms cubic-bezier(0.22, 1, 0.36, 1), top ${transitionDurationMs}ms cubic-bezier(0.22, 1, 0.36, 1), width ${transitionDurationMs}ms cubic-bezier(0.22, 1, 0.36, 1), height ${transitionDurationMs}ms cubic-bezier(0.22, 1, 0.36, 1)`,
       }}
     >
       <div
@@ -343,12 +407,18 @@ const MosaicPanel: React.FC<{
       >
         {layers.map((layer) => {
           const isFailed = failedIds.has(layer.photo.id);
-          const transform = layer.entering
+          const transform = simpleTransitions
+            ? 'none'
+            : layer.entering
             ? getInitialTransform(transitionStyle, layer.direction)
             : layer.exiting
             ? getExitTransform(transitionStyle, layer.direction)
             : 'translate3d(0, 0, 0) scale(1)';
           const opacity = layer.entering || layer.exiting ? 0 : 1;
+          const promoteLayer =
+            !simpleTransitions &&
+            (!nestMode || layer.entering || layer.exiting || Boolean(layer.kbSpec));
+          const simpleDurMs = Math.min(340, Math.max(140, Math.round(transitionDurationMs * 0.35)));
 
           return (
             <div
@@ -357,8 +427,10 @@ const MosaicPanel: React.FC<{
               style={{
                 opacity,
                 transform,
-                transition: `opacity ${transitionDurationMs}ms cubic-bezier(0.22, 1, 0.36, 1), transform ${transitionDurationMs}ms cubic-bezier(0.22, 1, 0.36, 1)`,
-                willChange: 'transform, opacity',
+                transition: simpleTransitions
+                  ? `opacity ${simpleDurMs}ms ease-out`
+                  : `opacity ${transitionDurationMs}ms cubic-bezier(0.22, 1, 0.36, 1), transform ${transitionDurationMs}ms cubic-bezier(0.22, 1, 0.36, 1)`,
+                willChange: promoteLayer ? 'transform, opacity' : 'auto',
               }}
             >
               {isFailed ? (
@@ -369,25 +441,32 @@ const MosaicPanel: React.FC<{
                   </span>
                 </div>
               ) : isVideoItem(layer.photo) ? (
-                <VideoSlideLayer
-                  photo={layer.photo}
-                  paused={paused}
-                  exiting={layer.exiting}
-                  videoSoundEnabled={videoSoundEnabled}
-                  loopVideo={loopVideo}
-                  onEnded={() => onVideoEnded(layer.photo.id)}
-                  onError={() => {
-                    setFailedIds((prev) => {
-                      const next = new Set(prev);
-                      next.add(layer.photo.id);
-                      return next;
-                    });
-                  }}
-                />
+                hiddenAndUnloaded ? (
+                  <div className="w-full h-full bg-[#0e0e10]" />
+                ) : (
+                  <VideoSlideLayer
+                    photo={layer.photo}
+                    paused={paused}
+                    exiting={layer.exiting}
+                    videoSoundEnabled={videoSoundEnabled}
+                    loopVideo={loopVideo}
+                    nestMode={nestMode}
+                    onEnded={() => onVideoEnded(layer.photo.id)}
+                    onError={() => {
+                      setFailedIds((prev) => {
+                        const next = new Set(prev);
+                        next.add(layer.photo.id);
+                        return next;
+                      });
+                    }}
+                  />
+                )
               ) : (
                 <img
                   src={layer.photo.url}
                   alt={layer.photo.title}
+                  decoding="async"
+                  loading="eager"
                   referrerPolicy="no-referrer"
                   draggable={false}
                   onError={() => {
@@ -438,8 +517,32 @@ export const SlideshowCanvas: React.FC<SlideshowCanvasProps> = ({
   onSelectGallery,
   lastCommand,
   kioskMode = false,
+  nestMode = false,
+  managerOpen = false,
 }) => {
   const { settings, galleries, photos } = state;
+  const isKioskOrNest = kioskMode || nestMode;
+  const nestPreset = settings.nestQuality ?? 'balanced';
+  const nestVideosMode = settings.nestVideosMode ?? 'crushed';
+  const nestStripAudio = settings.nestStripAudio ?? true;
+  const effectiveMaxPanels = nestMode
+    ? Math.max(1, Math.min(settings.maxPanels, settings.nestMaxPanels ?? 2))
+    : settings.maxPanels;
+  const effectiveKenBurns = settings.kenBurns && (!nestMode || (settings.nestKenBurns ?? true));
+  const simpleTransitions = isKioskOrNest && Boolean(settings.nestSimpleTransitions);
+  const pauseWhenHidden = isKioskOrNest && (settings.kioskPauseWhenHidden ?? true);
+  const hideControlBar = isKioskOrNest && (settings.kioskHideControlBar ?? true);
+  const disableSwipes = isKioskOrNest && (settings.kioskDisableSwipes ?? true);
+  const disableBackdropBlur = isKioskOrNest && (settings.kioskDisableBackdropBlur ?? true);
+  const autoRefreshHours = isKioskOrNest ? (settings.kioskAutoRefreshHours ?? 4) : 0;
+  const effectiveVideoSound =
+    nestMode && nestStripAudio ? false : (settings.videoSoundEnabled ?? false);
+
+  const [isPageHidden, setIsPageHidden] = useState<boolean>(
+    () => typeof document !== 'undefined' && document.visibilityState === 'hidden'
+  );
+  const effectivePaused = settings.paused || (pauseWhenHidden && isPageHidden);
+
   const [now, setNow] = useState(() => new Date());
   const [viewport, setViewport] = useState(() => ({
     w: typeof window !== 'undefined' ? window.innerWidth : 1440,
@@ -470,8 +573,91 @@ export const SlideshowCanvas: React.FC<SlideshowCanvasProps> = ({
   const hudTimerRef = useRef<number | null>(null);
   const handledCmdAtRef = useRef<number>(0);
   const videoShownAtRef = useRef<{ key: string; at: number } | null>(null);
+  const pageBootAtRef = useRef<number>(Date.now());
+  const refreshDueRef = useRef<boolean>(false);
 
-  const playable = useMemo(() => resolvePlayablePhotos(state, now), [state, now]);
+  // Track document visibility so hidden Home Assistant Cast iframes pause timers & unload video decoders
+  useEffect(() => {
+    const syncVisibility = () => {
+      const hidden = document.visibilityState === 'hidden';
+      setIsPageHidden(hidden);
+      if (!hidden) {
+        setNow(new Date());
+        if (refreshDueRef.current && autoRefreshHours > 0 && !managerOpen) {
+          window.location.reload();
+        }
+      }
+    };
+    const onPageHide = () => setIsPageHidden(true);
+    const onPageShow = () => {
+      setIsPageHidden(false);
+      setNow(new Date());
+    };
+    document.addEventListener('visibilitychange', syncVisibility);
+    window.addEventListener('pagehide', onPageHide);
+    window.addEventListener('pageshow', onPageShow);
+    return () => {
+      document.removeEventListener('visibilitychange', syncVisibility);
+      window.removeEventListener('pagehide', onPageHide);
+      window.removeEventListener('pageshow', onPageShow);
+    };
+  }, [autoRefreshHours, managerOpen]);
+
+  // Scheduled quiet self-refresh to keep long-running Nest Hub Chromium WebViews free of heap fragmentation
+  useEffect(() => {
+    if (autoRefreshHours <= 0 || managerOpen) {
+      refreshDueRef.current = false;
+      return;
+    }
+    const intervalMs = autoRefreshHours * 3600 * 1000;
+    const checkDue = () => {
+      if (Date.now() - pageBootAtRef.current < intervalMs) return;
+      if (document.visibilityState === 'hidden') {
+        refreshDueRef.current = true;
+      } else {
+        window.location.reload();
+      }
+    };
+    checkDue();
+    const id = window.setInterval(checkDue, 60_000);
+    return () => window.clearInterval(id);
+  }, [autoRefreshHours, managerOpen]);
+
+  const effectiveState = useMemo(() => {
+    if (!nestMode) return state;
+    return {
+      ...state,
+      photos: state.photos.map((photo) => {
+        const encodedId = encodeURIComponent(photo.id);
+        const posterUrl = resolveAppUrl(
+          `/api/nest-media/${encodedId}?kind=poster&preset=${nestPreset}`
+        );
+        if (isVideoItem(photo)) {
+          if (nestVideosMode === 'poster_only') {
+            return {
+              ...photo,
+              mediaType: 'image' as const,
+              url: posterUrl,
+              posterUrl: undefined,
+            };
+          }
+          return {
+            ...photo,
+            url: resolveAppUrl(
+              `/api/nest-media/${encodedId}?preset=${nestPreset}&audio=${nestStripAudio ? '0' : '1'}`
+            ),
+            posterUrl,
+          };
+        }
+        return {
+          ...photo,
+          url: resolveAppUrl(`/api/nest-media/${encodedId}?preset=${nestPreset}`),
+        };
+      }),
+    };
+  }, [state, nestMode, nestPreset, nestVideosMode, nestStripAudio]);
+
+  const playable = useMemo(() => resolvePlayablePhotos(effectiveState, now), [effectiveState, now]);
   const pool = playable.photos;
   const maxDistinctMedia = useMemo(() => {
     const videoCount = pool.filter((p) => isVideoItem(p)).length;
@@ -479,15 +665,19 @@ export const SlideshowCanvas: React.FC<SlideshowCanvasProps> = ({
     return pool.length > 0 ? imageCount + (videoCount > 0 ? 1 : 0) : 0;
   }, [pool]);
   const poolKey = useMemo(
-    () => `${playable.galleryId || 'all'}:${pool.map((p) => p.id).join(',')}`,
-    [playable.galleryId, pool]
+    () =>
+      `${nestMode ? `nest:${nestPreset}:${nestVideosMode}:${nestStripAudio ? 'm' : 'a'}` : 'std'}:${playable.galleryId || 'all'}:${pool
+        .map((p) => p.id)
+        .join(',')}`,
+    [nestMode, nestPreset, nestVideosMode, nestStripAudio, playable.galleryId, pool]
   );
 
-  // Update clock every 15s (keeps schedule + dim window + clock crisp)
+  // Update clock every 15s (paused when hidden in kiosk/Nest mode)
   useEffect(() => {
+    if (pauseWhenHidden && isPageHidden) return;
     const id = window.setInterval(() => setNow(new Date()), 15000);
     return () => window.clearInterval(id);
-  }, []);
+  }, [pauseWhenHidden, isPageHidden]);
 
   // Track viewport size for optimal aspect-ratio matching
   useEffect(() => {
@@ -507,8 +697,8 @@ export const SlideshowCanvas: React.FC<SlideshowCanvasProps> = ({
 
   // Burn-in protection micro pixel-shift
   useEffect(() => {
-    if (!settings.pixelShiftEnabled) {
-      setPixelShift({ x: 0, y: 0 });
+    if (!settings.pixelShiftEnabled || (pauseWhenHidden && isPageHidden)) {
+      if (!settings.pixelShiftEnabled) setPixelShift({ x: 0, y: 0 });
       return;
     }
     const offsets = [
@@ -526,7 +716,7 @@ export const SlideshowCanvas: React.FC<SlideshowCanvasProps> = ({
       setPixelShift(offsets[step]);
     }, settings.pixelShiftIntervalSec * 1000);
     return () => window.clearInterval(id);
-  }, [settings.pixelShiftEnabled, settings.pixelShiftIntervalSec]);
+  }, [settings.pixelShiftEnabled, settings.pixelShiftIntervalSec, pauseWhenHidden, isPageHidden]);
 
   const recordRecent = useCallback((ids: string[], maxKeep: number) => {
     const merged = [...ids, ...recentIdsRef.current];
@@ -535,7 +725,7 @@ export const SlideshowCanvas: React.FC<SlideshowCanvasProps> = ({
 
   const chooseNextKenBurnsIndex = useCallback(
     (slotsList: SpreadSlot[], candidates: number[], allowQuietStill = true): number | null => {
-      if (!settings.kenBurns || settings.kenBurnsIntensity <= 0 || slotsList.length <= 0) {
+      if (!effectiveKenBurns || settings.kenBurnsIntensity <= 0 || slotsList.length <= 0) {
         return null;
       }
       const validPhotoCandidates = candidates.filter(
@@ -555,7 +745,7 @@ export const SlideshowCanvas: React.FC<SlideshowCanvasProps> = ({
       }
       return poolIndices[Math.floor(Math.random() * poolIndices.length)];
     },
-    [settings.kenBurns, settings.kenBurnsIntensity]
+    [effectiveKenBurns, settings.kenBurnsIntensity]
   );
 
   const aspectOptions = useMemo<AspectMatchOptions>(
@@ -574,7 +764,7 @@ export const SlideshowCanvas: React.FC<SlideshowCanvasProps> = ({
       }
       const nextTpl = pickTemplate(
         pool.length,
-        settings.maxPanels,
+        effectiveMaxPanels,
         viewport.w,
         viewport.h,
         templateIdRef.current,
@@ -629,7 +819,7 @@ export const SlideshowCanvas: React.FC<SlideshowCanvasProps> = ({
     },
     [
       pool,
-      settings.maxPanels,
+      effectiveMaxPanels,
       settings.transitionDurationMs,
       viewport.w,
       viewport.h,
@@ -642,7 +832,7 @@ export const SlideshowCanvas: React.FC<SlideshowCanvasProps> = ({
   const triggerSplitFrame = useCallback(
     (updateKenBurns = false): boolean => {
       const prev = slotsRef.current;
-      const effectiveMax = Math.min(Math.max(1, settings.maxPanels), Math.max(1, maxDistinctMedia));
+      const effectiveMax = Math.min(Math.max(1, effectiveMaxPanels), Math.max(1, maxDistinctMedia));
       if (prev.length === 0 || prev.length >= effectiveMax || pool.length <= prev.length) {
         return false;
       }
@@ -684,7 +874,7 @@ export const SlideshowCanvas: React.FC<SlideshowCanvasProps> = ({
     [
       pool,
       maxDistinctMedia,
-      settings.maxPanels,
+      effectiveMaxPanels,
       viewport.w,
       viewport.h,
       recordRecent,
@@ -769,8 +959,10 @@ export const SlideshowCanvas: React.FC<SlideshowCanvasProps> = ({
       lastSwappedIdxRef.current = primaryIdx;
 
       // Periodically swap two panels at once (every ~3-4 swaps) when enough panels & photos exist
+      // Disabled when simplified low-RAM transitions are enabled
       let shouldDouble = false;
       if (
+        !simpleTransitions &&
         forceIndex === null &&
         allowDouble &&
         prev.length >= 2 &&
@@ -872,6 +1064,7 @@ export const SlideshowCanvas: React.FC<SlideshowCanvasProps> = ({
     [
       pool,
       playOnceAndSwap,
+      simpleTransitions,
       settings.panelIntervalSec,
       viewport.w,
       viewport.h,
@@ -883,7 +1076,7 @@ export const SlideshowCanvas: React.FC<SlideshowCanvasProps> = ({
 
   const handleVideoEnded = useCallback(
     (photoId: string) => {
-      if (settings.paused || pool.length <= 1 || !playOnceAndSwap) return;
+      if (effectivePaused || pool.length <= 1 || !playOnceAndSwap) return;
       if (settings.transitionMode === 'spread') {
         triggerNewSpread(true);
         return;
@@ -895,14 +1088,14 @@ export const SlideshowCanvas: React.FC<SlideshowCanvasProps> = ({
         triggerSingleSwap(false, idx);
       }
     },
-    [settings.paused, settings.transitionMode, pool.length, playOnceAndSwap, triggerNewSpread, triggerSingleSwap]
+    [effectivePaused, settings.transitionMode, pool.length, playOnceAndSwap, triggerNewSpread, triggerSingleSwap]
   );
 
-  // Build initial spread or rebuild when library/maxPanels/active gallery changes
+  // Build initial spread or rebuild when library/maxPanels/active gallery/Nest mode changes
   useEffect(() => {
     triggerNewSpread(false);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [poolKey, settings.maxPanels]);
+  }, [poolKey, effectiveMaxPanels]);
 
   // Track when the active video entered screen and enforce a hard 30s playback cap
   const activeVideoKey = useMemo(() => {
@@ -918,7 +1111,7 @@ export const SlideshowCanvas: React.FC<SlideshowCanvasProps> = ({
     if (!videoShownAtRef.current || videoShownAtRef.current.key !== activeVideoKey) {
       videoShownAtRef.current = { key: activeVideoKey, at: Date.now() };
     }
-    if (settings.paused || pool.length <= 1) return;
+    if (effectivePaused || pool.length <= 1) return;
 
     const elapsed = Date.now() - videoShownAtRef.current.at;
     const remainingMs = Math.max(250, MAX_VIDEO_PLAYBACK_SEC * 1000 - elapsed);
@@ -934,15 +1127,17 @@ export const SlideshowCanvas: React.FC<SlideshowCanvasProps> = ({
     }, remainingMs);
 
     return () => window.clearTimeout(timer);
-  }, [activeVideoKey, settings.paused, settings.transitionMode, pool.length, triggerNewSpread, triggerSingleSwap]);
+  }, [activeVideoKey, effectivePaused, settings.transitionMode, pool.length, triggerNewSpread, triggerSingleSwap]);
 
   // Mid-beat dynamic frame-crop introduction:
   // When e.g. 2 panels are visible and one is animating, occasionally crop the resting frame
   // midway through the glide to introduce a third image organically.
+  // Disabled when simplified low-RAM transitions are enabled.
   useEffect(() => {
-    const effectiveMax = Math.min(Math.max(1, settings.maxPanels), Math.max(1, maxDistinctMedia));
+    const effectiveMax = Math.min(Math.max(1, effectiveMaxPanels), Math.max(1, maxDistinctMedia));
     if (
-      settings.paused ||
+      simpleTransitions ||
+      effectivePaused ||
       settings.transitionMode === 'spread' ||
       kenBurnsIndex === null ||
       slots.length < 2 ||
@@ -963,11 +1158,11 @@ export const SlideshowCanvas: React.FC<SlideshowCanvasProps> = ({
     return () => window.clearTimeout(timer);
     // Re-evaluate only on each new beat or spread
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [beatCycle, settings.paused, settings.transitionMode, settings.panelIntervalSec]);
+  }, [beatCycle, simpleTransitions, effectivePaused, settings.transitionMode, settings.panelIntervalSec]);
 
   // Main slideshow cadence loop with varied, non-repetitive choreography
   useEffect(() => {
-    if (settings.paused || pool.length <= 1) return;
+    if (effectivePaused || pool.length <= 1) return;
 
     const intervalMs =
       settings.transitionMode === 'spread'
@@ -1005,7 +1200,7 @@ export const SlideshowCanvas: React.FC<SlideshowCanvasProps> = ({
       // If a frame just completed its Ken Burns glide, always swap or retire it cleanly (zero snap-back)
       if (activeKb !== null) {
         lastBeatWasStillRef.current = false;
-        if (!hasPlayingOnceVideo && slots.length >= 3 && Math.random() < 0.22) {
+        if (!simpleTransitions && !hasPlayingOnceVideo && slots.length >= 3 && Math.random() < 0.22) {
           const merged = triggerMergeFrame(activeKb);
           if (!merged) triggerSingleSwap(true);
         } else {
@@ -1016,7 +1211,7 @@ export const SlideshowCanvas: React.FC<SlideshowCanvasProps> = ({
       }
 
       // Quiet beat (no active Ken Burns): vary organically between stillness, frame-crop split, merge, or swap
-      const effectiveMax = Math.min(Math.max(1, settings.maxPanels), Math.max(1, maxDistinctMedia));
+      const effectiveMax = Math.min(Math.max(1, effectiveMaxPanels), Math.max(1, maxDistinctMedia));
       const roll = Math.random();
 
       if (!lastBeatWasStillRef.current && roll < 0.22) {
@@ -1035,10 +1230,10 @@ export const SlideshowCanvas: React.FC<SlideshowCanvasProps> = ({
 
       lastBeatWasStillRef.current = false;
 
-      if (slots.length < effectiveMax && pool.length > slots.length && roll < 0.55) {
+      if (!simpleTransitions && slots.length < effectiveMax && pool.length > slots.length && roll < 0.55) {
         const splitOk = triggerSplitFrame(true);
         if (!splitOk) triggerSingleSwap(true);
-      } else if (!hasPlayingOnceVideo && slots.length >= 3 && roll < 0.72) {
+      } else if (!simpleTransitions && !hasPlayingOnceVideo && slots.length >= 3 && roll < 0.72) {
         const merged = triggerMergeFrame(null);
         if (!merged) triggerSingleSwap(true);
       } else {
@@ -1049,11 +1244,12 @@ export const SlideshowCanvas: React.FC<SlideshowCanvasProps> = ({
 
     return () => window.clearInterval(id);
   }, [
-    settings.paused,
+    effectivePaused,
+    simpleTransitions,
     settings.transitionMode,
     settings.panelIntervalSec,
     settings.spreadIntervalSec,
-    settings.maxPanels,
+    effectiveMaxPanels,
     playOnceAndSwap,
     pool.length,
     maxDistinctMedia,
@@ -1093,16 +1289,17 @@ export const SlideshowCanvas: React.FC<SlideshowCanvasProps> = ({
   }, []);
 
   const showHudTemporarily = useCallback(() => {
+    if (hideControlBar) return;
     setHudVisible(true);
     if (hudTimerRef.current) window.clearTimeout(hudTimerRef.current);
     hudTimerRef.current = window.setTimeout(() => {
       if (!galleryMenuOpen) setHudVisible(false);
     }, 3200);
-  }, [galleryMenuOpen]);
+  }, [galleryMenuOpen, hideControlBar]);
 
   const handleTouchStart = useCallback(
     (e: React.TouchEvent<HTMLDivElement>) => {
-      if (photos.length === 0 || galleryMenuOpen || e.touches.length !== 1) {
+      if (disableSwipes || photos.length === 0 || galleryMenuOpen || e.touches.length !== 1) {
         touchStartRef.current = null;
         return;
       }
@@ -1116,17 +1313,24 @@ export const SlideshowCanvas: React.FC<SlideshowCanvasProps> = ({
       const touch = e.touches[0];
       touchStartRef.current = { x: touch.clientX, y: touch.clientY, at: Date.now() };
     },
-    [photos.length, galleryMenuOpen]
+    [disableSwipes, photos.length, galleryMenuOpen]
   );
 
-  const handleTouchMove = useCallback((e: React.TouchEvent<HTMLDivElement>) => {
-    if (e.touches.length !== 1) {
-      touchStartRef.current = null;
-    }
-  }, []);
+  const handleTouchMove = useCallback(
+    (e: React.TouchEvent<HTMLDivElement>) => {
+      if (disableSwipes || e.touches.length !== 1) {
+        touchStartRef.current = null;
+      }
+    },
+    [disableSwipes]
+  );
 
   const handleTouchEnd = useCallback(
     (e: React.TouchEvent<HTMLDivElement>) => {
+      if (disableSwipes) {
+        touchStartRef.current = null;
+        return;
+      }
       const start = touchStartRef.current;
       touchStartRef.current = null;
       if (!start || e.changedTouches.length === 0) return;
@@ -1154,7 +1358,7 @@ export const SlideshowCanvas: React.FC<SlideshowCanvasProps> = ({
         triggerSingleSwap(true, null, true);
       }
     },
-    [triggerNewSpread, triggerSingleSwap]
+    [disableSwipes, triggerNewSpread, triggerSingleSwap]
   );
 
   const handleTouchCancel = useCallback(() => {
@@ -1163,6 +1367,7 @@ export const SlideshowCanvas: React.FC<SlideshowCanvasProps> = ({
 
   useEffect(() => {
     const onMove = (e: PointerEvent) => {
+      if (hideControlBar) return;
       if (e.pointerType === 'touch') return;
       if (Date.now() < suppressMoveUntilRef.current) return;
       showHudTemporarily();
@@ -1181,7 +1386,7 @@ export const SlideshowCanvas: React.FC<SlideshowCanvasProps> = ({
         showHudTemporarily();
       } else if (e.key === 'Escape') {
         hideHud();
-      } else if (e.key.toLowerCase() === 'm' || e.key.toLowerCase() === 's') {
+      } else if (!kioskMode && (e.key.toLowerCase() === 'm' || e.key.toLowerCase() === 's')) {
         onOpenManager();
       } else if (e.key.toLowerCase() === 'f') {
         if (document.fullscreenElement) {
@@ -1191,14 +1396,16 @@ export const SlideshowCanvas: React.FC<SlideshowCanvasProps> = ({
         }
       }
     };
-    window.addEventListener('pointermove', onMove, { passive: true });
+    if (!hideControlBar) {
+      window.addEventListener('pointermove', onMove, { passive: true });
+    }
     window.addEventListener('keydown', onKey);
     return () => {
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('keydown', onKey);
       if (hudTimerRef.current) window.clearTimeout(hudTimerRef.current);
     };
-  }, [showHudTemporarily, hideHud, onTogglePause, onOpenManager, triggerNewSpread, triggerSingleSwap]);
+  }, [hideControlBar, kioskMode, showHudTemporarily, hideHud, onTogglePause, onOpenManager, triggerNewSpread, triggerSingleSwap]);
 
   const toggleFullscreen = () => {
     if (document.fullscreenElement) {
@@ -1213,21 +1420,25 @@ export const SlideshowCanvas: React.FC<SlideshowCanvasProps> = ({
 
   return (
     <div
-      className="fixed inset-0 w-screen h-screen overflow-hidden bg-[#050505] touch-none"
-      onTouchStart={handleTouchStart}
-      onTouchMove={handleTouchMove}
-      onTouchEnd={handleTouchEnd}
-      onTouchCancel={handleTouchCancel}
-      onClick={() => {
-        if (Date.now() < suppressClickUntilRef.current) return;
-        if (galleryMenuOpen) {
-          setGalleryMenuOpen(false);
-        } else if (hudVisible) {
-          hideHud();
-        } else {
-          showHudTemporarily();
-        }
-      }}
+      className={`fixed inset-0 w-screen h-screen overflow-hidden bg-[#050505] ${disableSwipes ? '' : 'touch-none'}`}
+      onTouchStart={disableSwipes ? undefined : handleTouchStart}
+      onTouchMove={disableSwipes ? undefined : handleTouchMove}
+      onTouchEnd={disableSwipes ? undefined : handleTouchEnd}
+      onTouchCancel={disableSwipes ? undefined : handleTouchCancel}
+      onClick={
+        hideControlBar
+          ? undefined
+          : () => {
+              if (Date.now() < suppressClickUntilRef.current) return;
+              if (galleryMenuOpen) {
+                setGalleryMenuOpen(false);
+              } else if (hudVisible) {
+                hideHud();
+              } else {
+                showHudTemporarily();
+              }
+            }
+      }
     >
       {/* Mosaic canvas with optional burn-in pixel shift */}
       {photos.length === 0 ? (
@@ -1236,18 +1447,22 @@ export const SlideshowCanvas: React.FC<SlideshowCanvasProps> = ({
             Folio
           </h1>
           <p className="text-sm text-[#a1a1aa] max-w-sm leading-relaxed mb-8">
-            Your gallery is currently empty. Upload photos, short videos, drop a ZIP archive, or connect Google Drive to begin the slideshow.
+            {kioskMode
+              ? 'Your gallery is currently empty. Add photos from the Folio management console on another device.'
+              : 'Your gallery is currently empty. Upload photos, short videos, drop a ZIP archive, or connect Google Drive to begin the slideshow.'}
           </p>
-          <button
-            onClick={(e) => {
-              e.stopPropagation();
-              onOpenManager('galleries');
-            }}
-            className="inline-flex items-center gap-2 px-5 py-2.5 rounded-lg bg-[#e5a93b] text-[#0b0b0c] text-sm font-medium hover:bg-[#f0bc5c] transition-colors cursor-pointer"
-          >
-            <Upload className="w-4 h-4" />
-            <span>Add Photos</span>
-          </button>
+          {!kioskMode && (
+            <button
+              onClick={(e) => {
+                e.stopPropagation();
+                onOpenManager('galleries');
+              }}
+              className="inline-flex items-center gap-2 px-5 py-2.5 rounded-lg bg-[#e5a93b] text-[#0b0b0c] text-sm font-medium hover:bg-[#f0bc5c] transition-colors cursor-pointer"
+            >
+              <Upload className="w-4 h-4" />
+              <span>Add Photos</span>
+            </button>
+          )}
         </div>
       ) : (
         <div
@@ -1280,17 +1495,22 @@ export const SlideshowCanvas: React.FC<SlideshowCanvasProps> = ({
                   style={{ borderRadius: `${settings.radiusPx}px` }}
                 >
                   {isVideoItem(slot.photo) && !slot.photo.posterUrl ? (
-                    <video
-                      src={slot.photo.url}
-                      muted
-                      playsInline
-                      preload="metadata"
-                      className="w-full h-full object-cover opacity-80"
-                    />
+                    nestMode ? (
+                      <div className="w-full h-full bg-[#0e0e10]" />
+                    ) : (
+                      <video
+                        src={slot.photo.url}
+                        muted
+                        playsInline
+                        preload="metadata"
+                        className="w-full h-full object-cover opacity-80"
+                      />
+                    )
                   ) : (
                     <img
                       src={slot.photo.posterUrl || slot.photo.url}
                       alt=""
+                      decoding="async"
                       referrerPolicy="no-referrer"
                       className="w-full h-full object-cover opacity-80"
                     />
@@ -1308,7 +1528,7 @@ export const SlideshowCanvas: React.FC<SlideshowCanvasProps> = ({
                 transitionStyle={settings.transitionStyle}
                 transitionDurationMs={settings.transitionDurationMs}
                 kenBurnsActive={
-                  settings.kenBurns &&
+                  effectiveKenBurns &&
                   settings.kenBurnsIntensity > 0 &&
                   !isVideoItem(slot.photo) &&
                   kenBurnsIndex !== null &&
@@ -1320,8 +1540,8 @@ export const SlideshowCanvas: React.FC<SlideshowCanvasProps> = ({
                     ? settings.spreadIntervalSec + 0.8
                     : settings.panelIntervalSec + 0.8
                 }
-                paused={settings.paused}
-                videoSoundEnabled={settings.videoSoundEnabled ?? false}
+                paused={effectivePaused}
+                videoSoundEnabled={effectiveVideoSound}
                 loopVideo={!playOnceAndSwap || pool.length <= 1}
                 onVideoEnded={handleVideoEnded}
                 showMetadata={settings.showMetadata}
@@ -1331,6 +1551,9 @@ export const SlideshowCanvas: React.FC<SlideshowCanvasProps> = ({
                 metadataFields={settings.metadataFields}
                 galleries={galleries}
                 activeLabel={playable.label}
+                nestMode={nestMode}
+                simpleTransitions={simpleTransitions}
+                hiddenAndUnloaded={pauseWhenHidden && isPageHidden}
               />
             ))}
           </div>
@@ -1353,129 +1576,147 @@ export const SlideshowCanvas: React.FC<SlideshowCanvasProps> = ({
         />
       )}
 
-      {/* Auto-hiding minimalist control HUD */}
-      <div
-        data-no-gesture="true"
-        onClick={(e) => e.stopPropagation()}
-        className={`fixed bottom-7 left-1/2 -translate-x-1/2 z-30 transition-all duration-300 ${
-          hudVisible || galleryMenuOpen
-            ? 'opacity-100 translate-y-0 pointer-events-auto'
-            : 'opacity-0 translate-y-2 pointer-events-none'
-        }`}
-      >
-        {/* Quick gallery picker popover */}
-        {galleryMenuOpen && (
-          <div className="mb-2.5 w-64 max-h-[60vh] overflow-y-auto touch-pan-y rounded-xl bg-[#111113]/95 backdrop-blur-md border border-[#262629] p-1.5 shadow-2xl">
-            <button
-              onClick={() => {
-                onSelectGallery(null);
-                setGalleryMenuOpen(false);
-              }}
-              className={`w-full flex items-center justify-between px-3 py-2 rounded-lg text-left text-xs transition-colors cursor-pointer ${
-                settings.playbackMode === 'shuffle_all'
-                  ? 'bg-[#e5a93b]/15 text-[#e5a93b]'
-                  : 'text-[#e4e4e7] hover:bg-white/5'
+      {/* Auto-hiding minimalist control HUD (completely omitted when hidden in Kiosk/Nest mode) */}
+      {!hideControlBar && (
+        <div
+          data-no-gesture="true"
+          onClick={(e) => e.stopPropagation()}
+          className={`fixed bottom-7 left-1/2 -translate-x-1/2 z-30 transition-all duration-300 ${
+            hudVisible || galleryMenuOpen
+              ? 'opacity-100 translate-y-0 pointer-events-auto'
+              : 'opacity-0 translate-y-2 pointer-events-none'
+          }`}
+        >
+          {/* Quick gallery picker popover */}
+          {galleryMenuOpen && (
+            <div
+              className={`mb-2.5 w-64 max-h-[60vh] overflow-y-auto touch-pan-y rounded-xl border border-[#262629] p-1.5 shadow-2xl ${
+                disableBackdropBlur ? 'bg-[#111113]/96' : 'bg-[#111113]/95 backdrop-blur-md'
               }`}
             >
-              <span>All Photographs</span>
-              <span className="font-[var(--font-mono)] text-[11px] opacity-65 tabular-nums">
-                {photos.length}
-              </span>
+              <button
+                onClick={() => {
+                  onSelectGallery(null);
+                  setGalleryMenuOpen(false);
+                }}
+                className={`w-full flex items-center justify-between px-3 py-2 rounded-lg text-left text-xs transition-colors cursor-pointer ${
+                  settings.playbackMode === 'shuffle_all'
+                    ? 'bg-[#e5a93b]/15 text-[#e5a93b]'
+                    : 'text-[#e4e4e7] hover:bg-white/5'
+                }`}
+              >
+                <span>All Photographs</span>
+                <span className="font-[var(--font-mono)] text-[11px] opacity-65 tabular-nums">
+                  {photos.length}
+                </span>
+              </button>
+              {galleries.map((g: Gallery) => {
+                const count = photos.filter((p) => p.galleryIds.includes(g.id)).length;
+                const active = settings.playbackMode === 'gallery' && settings.activeGalleryId === g.id;
+                return (
+                  <button
+                    key={g.id}
+                    onClick={() => {
+                      onSelectGallery(g.id);
+                      setGalleryMenuOpen(false);
+                    }}
+                    className={`w-full flex items-center justify-between px-3 py-2 rounded-lg text-left text-xs transition-colors cursor-pointer ${
+                      active ? 'bg-[#e5a93b]/15 text-[#e5a93b]' : 'text-[#e4e4e7] hover:bg-white/5'
+                    }`}
+                  >
+                    <span className="truncate">{g.name}</span>
+                    <span className="font-[var(--font-mono)] text-[11px] opacity-65 tabular-nums">
+                      {count}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
+          <div
+            className={`flex items-center gap-1 px-2 py-1.5 rounded-full border border-white/10 shadow-2xl ${
+              disableBackdropBlur ? 'bg-[#111113]/96' : 'bg-[#111113]/88 backdrop-blur-md'
+            }`}
+          >
+            <button
+              onClick={onTogglePause}
+              title={settings.paused ? 'Resume (Space)' : 'Pause (Space)'}
+              className="h-9 w-9 inline-flex items-center justify-center rounded-full text-[#f4f4f5] hover:bg-white/10 transition-colors cursor-pointer"
+            >
+              {settings.paused ? <Play className="w-4 h-4" /> : <Pause className="w-4 h-4" />}
             </button>
-            {galleries.map((g: Gallery) => {
-              const count = photos.filter((p) => p.galleryIds.includes(g.id)).length;
-              const active = settings.playbackMode === 'gallery' && settings.activeGalleryId === g.id;
-              return (
+
+            <button
+              onClick={() => triggerSingleSwap(true, null, true)}
+              title="Swap one panel (Left Arrow)"
+              className="h-9 px-3 inline-flex items-center gap-1.5 rounded-full text-xs text-[#e4e4e7] hover:bg-white/10 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Shuffle className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">Swap</span>
+            </button>
+
+            <button
+              onClick={() => triggerNewSpread(true)}
+              title="Next spread (Right Arrow)"
+              className="h-9 px-3 inline-flex items-center gap-1.5 rounded-full text-xs text-[#e4e4e7] hover:bg-white/10 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <SkipForward className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">Next</span>
+            </button>
+
+            <div className="w-px h-4 bg-white/15 mx-1" aria-hidden="true" />
+
+            <button
+              onClick={() => setGalleryMenuOpen((o) => !o)}
+              className="h-9 px-3 inline-flex items-center gap-1.5 rounded-full text-xs text-[#e4e4e7] hover:bg-white/10 transition-colors whitespace-nowrap shrink-0 max-w-[160px] cursor-pointer"
+              title="Switch gallery"
+            >
+              <span className="truncate">{playable.label}</span>
+            </button>
+
+            <button
+              onClick={toggleFullscreen}
+              title="Toggle fullscreen (F)"
+              className="h-9 w-9 inline-flex items-center justify-center rounded-full text-[#e4e4e7] hover:bg-white/10 transition-colors cursor-pointer"
+            >
+              {isFullscreen ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
+            </button>
+
+            {!kioskMode && (
+              <>
+                <div className="w-px h-4 bg-white/15 mx-1" aria-hidden="true" />
+
                 <button
-                  key={g.id}
-                  onClick={() => {
-                    onSelectGallery(g.id);
-                    setGalleryMenuOpen(false);
-                  }}
-                  className={`w-full flex items-center justify-between px-3 py-2 rounded-lg text-left text-xs transition-colors cursor-pointer ${
-                    active ? 'bg-[#e5a93b]/15 text-[#e5a93b]' : 'text-[#e4e4e7] hover:bg-white/5'
-                  }`}
+                  onClick={() => onOpenManager('galleries')}
+                  className="h-9 px-3.5 inline-flex items-center gap-1.5 rounded-full bg-[#e5a93b] text-[#0b0b0c] text-xs font-medium hover:bg-[#f0bc5c] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                 >
-                  <span className="truncate">{g.name}</span>
-                  <span className="font-[var(--font-mono)] text-[11px] opacity-65 tabular-nums">
-                    {count}
-                  </span>
+                  <SlidersHorizontal className="w-3.5 h-3.5" />
+                  <span>Manage</span>
                 </button>
-              );
-            })}
+              </>
+            )}
           </div>
-        )}
-
-        <div className="flex items-center gap-1 px-2 py-1.5 rounded-full bg-[#111113]/88 backdrop-blur-md border border-white/10 shadow-2xl">
-          <button
-            onClick={onTogglePause}
-            title={settings.paused ? 'Resume (Space)' : 'Pause (Space)'}
-            className="h-9 w-9 inline-flex items-center justify-center rounded-full text-[#f4f4f5] hover:bg-white/10 transition-colors cursor-pointer"
-          >
-            {settings.paused ? <Play className="w-4 h-4" /> : <Pause className="w-4 h-4" />}
-          </button>
-
-          <button
-            onClick={() => triggerSingleSwap(true, null, true)}
-            title="Swap one panel (Left Arrow)"
-            className="h-9 px-3 inline-flex items-center gap-1.5 rounded-full text-xs text-[#e4e4e7] hover:bg-white/10 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            <Shuffle className="w-3.5 h-3.5" />
-            <span className="hidden sm:inline">Swap</span>
-          </button>
-
-          <button
-            onClick={() => triggerNewSpread(true)}
-            title="Next spread (Right Arrow)"
-            className="h-9 px-3 inline-flex items-center gap-1.5 rounded-full text-xs text-[#e4e4e7] hover:bg-white/10 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            <SkipForward className="w-3.5 h-3.5" />
-            <span className="hidden sm:inline">Next</span>
-          </button>
-
-          <div className="w-px h-4 bg-white/15 mx-1" aria-hidden="true" />
-
-          <button
-            onClick={() => setGalleryMenuOpen((o) => !o)}
-            className="h-9 px-3 inline-flex items-center gap-1.5 rounded-full text-xs text-[#e4e4e7] hover:bg-white/10 transition-colors whitespace-nowrap shrink-0 max-w-[160px] cursor-pointer"
-            title="Switch gallery"
-          >
-            <span className="truncate">{playable.label}</span>
-          </button>
-
-          <button
-            onClick={toggleFullscreen}
-            title="Toggle fullscreen (F)"
-            className="h-9 w-9 inline-flex items-center justify-center rounded-full text-[#e4e4e7] hover:bg-white/10 transition-colors cursor-pointer"
-          >
-            {isFullscreen ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
-          </button>
-
-          <div className="w-px h-4 bg-white/15 mx-1" aria-hidden="true" />
-
-          <button
-            onClick={() => onOpenManager('galleries')}
-            className="h-9 px-3.5 inline-flex items-center gap-1.5 rounded-full bg-[#e5a93b] text-[#0b0b0c] text-xs font-medium hover:bg-[#f0bc5c] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            <SlidersHorizontal className="w-3.5 h-3.5" />
-            <span>Manage</span>
-          </button>
         </div>
-      </div>
+      )}
 
       {/* Subtle corner manage button for touch screens before pointer move */}
-      {!hudVisible && !kioskMode && (settings.showCornerSettings ?? true) && photos.length > 0 && (
-        <button
-          aria-label="Open management console"
-          onClick={(e) => {
-            e.stopPropagation();
-            onOpenManager('galleries');
-          }}
-          className="fixed top-5 right-5 z-20 h-9 w-9 rounded-full bg-black/25 hover:bg-black/60 text-white/40 hover:text-white/95 inline-flex items-center justify-center transition-all duration-300 opacity-30 hover:opacity-100 cursor-pointer"
-        >
-          <SlidersHorizontal className="w-4 h-4" />
-        </button>
-      )}
+      {!hudVisible &&
+        !kioskMode &&
+        !hideControlBar &&
+        (settings.showCornerSettings ?? true) &&
+        photos.length > 0 && (
+          <button
+            aria-label="Open management console"
+            onClick={(e) => {
+              e.stopPropagation();
+              onOpenManager('galleries');
+            }}
+            className="fixed top-5 right-5 z-20 h-9 w-9 rounded-full bg-black/25 hover:bg-black/60 text-white/40 hover:text-white/95 inline-flex items-center justify-center transition-all duration-300 opacity-30 hover:opacity-100 cursor-pointer"
+          >
+            <SlidersHorizontal className="w-4 h-4" />
+          </button>
+        )}
     </div>
   );
 };

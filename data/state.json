@@ -204,20 +204,35 @@
     "weatherPosition": "bottom-right",
     "showMetadata": true,
     "metadataPosition": "top-left",
-    "metadataStyle": "hairline",
+    "metadataStyle": "minimal_caps",
     "metadataLayout": "inline",
     "metadataFields": [
       "title",
       "gallery",
       "exposure"
     ],
-    "showCornerSettings": true,
+    "showCornerSettings": false,
     "nightDimEnabled": false,
     "nightDimStart": "22:30",
     "nightDimEnd": "06:30",
     "nightDimOpacity": 0.48,
     "pixelShiftEnabled": true,
-    "pixelShiftIntervalSec": 120
+    "pixelShiftIntervalSec": 120,
+    "nestModeGlobal": false,
+    "nestAutoDetect": true,
+    "nestQuality": "balanced",
+    "nestMaxPanels": 2,
+    "nestVideosMode": "crushed",
+    "nestStripAudio": true,
+    "nestKenBurns": true,
+    "nestSimpleTransitions": false,
+    "nestCacheMaxMb": 500,
+    "nestPrewarmOnUpload": false,
+    "kioskHideControlBar": true,
+    "kioskDisableSwipes": true,
+    "kioskDisableBackdropBlur": true,
+    "kioskPauseWhenHidden": true,
+    "kioskAutoRefreshHours": 4
   },
-  "version": 7
+  "version": 26
 }

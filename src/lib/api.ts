@@ -3,6 +3,8 @@ import type {
   CityResult,
   DisplaySettings,
   Gallery,
+  NestCacheStats,
+  NestPrewarmStatus,
   PhotoItem,
   RemoteCommandType,
   ScheduleRule,
@@ -92,7 +94,12 @@ export const api = {
       body: JSON.stringify({ schedules }),
     }),
 
-  uploadFiles: (files: File[], galleryIds: string[], source: 'upload' | 'drive' = 'upload') => {
+  uploadFiles: (
+    files: File[],
+    galleryIds: string[],
+    source: 'upload' | 'drive' = 'upload',
+    signal?: AbortSignal
+  ) => {
     const form = new FormData();
     for (const file of files) {
       form.append('files', file);
@@ -101,12 +108,15 @@ export const api = {
     form.append('source', source);
     return jsonRequest<{
       addedCount: number;
+      convertedCount?: number;
       trimmedCount?: number;
       added: PhotoItem[];
       skipped: string[];
+      skippedDetails?: Array<{ filename: string; reason: string }>;
     }>('/api/upload', {
       method: 'POST',
       body: form,
+      signal,
     });
   },
 
@@ -145,4 +155,23 @@ export const api = {
     jsonRequest<WeatherData>(
       `/api/weather?lat=${encodeURIComponent(String(lat))}&lon=${encodeURIComponent(String(lon))}&unit=${unit}&city=${encodeURIComponent(city)}`
     ),
+
+  getNestCacheStats: () => jsonRequest<NestCacheStats>('/api/nest-cache/stats'),
+
+  clearNestCache: () =>
+    jsonRequest<{ ok: boolean; clearedFiles: number; stats: NestCacheStats }>('/api/nest-cache', {
+      method: 'DELETE',
+    }),
+
+  getNestPrewarmStatus: () => jsonRequest<NestPrewarmStatus>('/api/nest-cache/prewarm'),
+
+  startNestPrewarm: () =>
+    jsonRequest<NestPrewarmStatus>('/api/nest-cache/prewarm', {
+      method: 'POST',
+    }),
+
+  cancelNestPrewarm: () =>
+    jsonRequest<NestPrewarmStatus>('/api/nest-cache/prewarm', {
+      method: 'DELETE',
+    }),
 };

@@ -64,6 +64,8 @@ export type MetadataPosition =
 export type MetadataStyle = 'hairline' | 'editorial' | 'technical' | 'minimal_caps';
 export type MetadataLayout = 'inline' | 'stacked';
 export type MetadataField = 'title' | 'gallery' | 'camera' | 'exposure' | 'date';
+export type NestQualityPreset = 'ultra_light' | 'balanced' | 'crisp';
+export type NestVideoMode = 'crushed' | 'poster_only';
 
 export interface DisplaySettings {
   // Playback & layout
@@ -114,6 +116,44 @@ export interface DisplaySettings {
   nightDimOpacity: number;
   pixelShiftEnabled: boolean;
   pixelShiftIntervalSec: number;
+
+  // Nest Hub, Kiosk & Low-Memory Cast Mode
+  nestModeGlobal: boolean;
+  nestAutoDetect: boolean;
+  nestQuality: NestQualityPreset;
+  nestMaxPanels: number;
+  nestVideosMode: NestVideoMode;
+  nestStripAudio: boolean;
+  nestKenBurns: boolean;
+  nestSimpleTransitions: boolean;
+  nestCacheMaxMb: number; // 0 = unlimited, otherwise 50..4096 MB
+  nestPrewarmOnUpload: boolean;
+  kioskHideControlBar: boolean;
+  kioskDisableSwipes: boolean;
+  kioskDisableBackdropBlur: boolean;
+  kioskPauseWhenHidden: boolean;
+  kioskAutoRefreshHours: number; // 0 = off, 1..24 hours
+}
+
+export interface NestCacheStats {
+  fileCount: number;
+  totalBytes: number;
+  maxBytes: number;
+}
+
+export interface NestPrewarmStatus {
+  running: boolean;
+  total: number;
+  completed: number;
+  generated: number;
+  cached: number;
+  failed: number;
+  currentTitle: string | null;
+  preset: NestQualityPreset;
+  stoppedReason: 'completed' | 'cancelled' | 'disk_limit' | null;
+  startedAt: string | null;
+  finishedAt: string | null;
+  stats: NestCacheStats;
 }
 
 export interface AppState {
@@ -198,6 +238,22 @@ export const DEFAULT_SETTINGS: DisplaySettings = {
   nightDimOpacity: 0.48,
   pixelShiftEnabled: true,
   pixelShiftIntervalSec: 120,
+
+  nestModeGlobal: false,
+  nestAutoDetect: true,
+  nestQuality: 'balanced',
+  nestMaxPanels: 2,
+  nestVideosMode: 'crushed',
+  nestStripAudio: true,
+  nestKenBurns: true,
+  nestSimpleTransitions: false,
+  nestCacheMaxMb: 500,
+  nestPrewarmOnUpload: false,
+  kioskHideControlBar: true,
+  kioskDisableSwipes: true,
+  kioskDisableBackdropBlur: true,
+  kioskPauseWhenHidden: true,
+  kioskAutoRefreshHours: 4,
 };
 
 function parseMinutes(hhmm: string): number {

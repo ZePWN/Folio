@@ -10,11 +10,11 @@ COPY . .
 RUN npm run build
 RUN npx esbuild server.ts --bundle --platform=node --format=esm --packages=external --outfile=server.mjs
 
-# Install only the 6 pure-JS server runtime dependencies (no Vite/Tailwind/native binaries)
+# Install only the pure-JS server runtime dependencies (no Vite/Tailwind/native binaries)
 RUN mkdir -p /app/runner-deps && node -e "\
 const fs = require('fs'); \
 const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8')); \
-const keep = ['adm-zip', 'dotenv', 'exifr', 'express', 'image-size', 'multer']; \
+const keep = ['adm-zip', 'dotenv', 'exifr', 'express', 'heic-convert', 'image-size', 'multer']; \
 const out = { \
   name: 'folio-server', \
   private: true, \
@@ -27,7 +27,7 @@ fs.writeFileSync('/app/runner-deps/package.json', JSON.stringify(out, null, 2));
 FROM node:22-alpine AS runner
 WORKDIR /app
 
-RUN apk add --no-cache ffmpeg
+RUN apk add --no-cache ffmpeg libheif-tools
 
 LABEL org.opencontainers.image.source="https://github.com/ZePWN/Folio"
 LABEL org.opencontainers.image.description="Minimalist magazine-style digital art gallery and screensaver"

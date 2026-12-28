@@ -21,6 +21,10 @@ import type {
   MetadataLayout,
   MetadataPosition,
   MetadataStyle,
+  NestCacheStats,
+  NestPrewarmStatus,
+  NestQualityPreset,
+  NestVideoMode,
   OverlayCorner,
   PhotoExif,
   PhotoItem,
@@ -45,11 +49,22 @@ const PORT = Number.parseInt(process.env.PORT || '3000', 10);
 const DATA_DIR = path.resolve(process.env.DATA_DIR || path.join(__dirname, 'data'));
 const UPLOAD_DIR = path.join(DATA_DIR, 'uploads');
 const TMP_DIR = path.join(DATA_DIR, 'tmp');
+const NEST_CACHE_DIR = path.join(DATA_DIR, 'nest-cache');
+const ASSETS_DIR = path.resolve(__dirname, 'src', 'assets');
 const STATE_FILE = path.join(DATA_DIR, 'state.json');
 
-const ALLOWED_IMAGE_EXTENSIONS = new Set(['.jpg', '.jpeg', '.png', '.webp', '.gif', '.avif']);
+const ALLOWED_STANDARD_IMAGE_EXTENSIONS = new Set(['.jpg', '.jpeg', '.png', '.webp', '.gif', '.avif']);
+const ALLOWED_HEIC_EXTENSIONS = new Set(['.heic', '.heif']);
+const ALLOWED_IMAGE_EXTENSIONS = new Set([
+  ...ALLOWED_STANDARD_IMAGE_EXTENSIONS,
+  ...ALLOWED_HEIC_EXTENSIONS,
+]);
 const ALLOWED_VIDEO_EXTENSIONS = new Set(['.mp4', '.mov', '.webm', '.m4v']);
 const ALLOWED_MEDIA_EXTENSIONS = new Set([...ALLOWED_IMAGE_EXTENSIONS, ...ALLOWED_VIDEO_EXTENSIONS]);
+const SERVABLE_MEDIA_EXTENSIONS = new Set([
+  ...ALLOWED_STANDARD_IMAGE_EXTENSIONS,
+  ...ALLOWED_VIDEO_EXTENSIONS,
+]);
 const ALLOWED_MIME_TYPES = new Set([
   'image/jpeg',
   'image/jpg',
@@ -57,21 +72,35 @@ const ALLOWED_MIME_TYPES = new Set([
   'image/webp',
   'image/gif',
   'image/avif',
+  'image/heic',
+  'image/heif',
+  'image/heic-sequence',
+  'image/heif-sequence',
   'video/mp4',
   'video/quicktime',
   'video/webm',
   'video/x-m4v',
   'application/zip',
   'application/x-zip-compressed',
-  'application/octet-stream',
 ]);
+const IGNORED_ZIP_BASENAMES = new Set(['thumbs.db', 'desktop.ini']);
 
 const MAX_UPLOAD_FILES = 30;
 const MAX_SINGLE_FILE_BYTES = 150 * 1024 * 1024; // 150 MB (allows raw clips before 30s trim)
+const MAX_ZIP_FILE_BYTES = 300 * 1024 * 1024; // 300 MB archive limit
 const MAX_ZIP_ENTRIES = 160;
 const MAX_ZIP_ENTRY_BYTES = 100 * 1024 * 1024; // 100 MB
 const MAX_ZIP_TOTAL_BYTES = 300 * 1024 * 1024; // 300 MB
 const MAX_VIDEO_DURATION_SEC = 30;
+
+interface SkippedUploadDetail {
+  filename: string;
+  reason: string;
+}
+
+interface UploadRequest extends Request {
+  skippedUploads?: SkippedUploadDetail[];
+}
 
 interface StoredState {
   photos: PhotoItem[];
@@ -93,6 +122,7 @@ const weatherCache = new Map<string, { data: WeatherData; expiresAt: number }>()
 function ensureDirs(): void {
   fs.mkdirSync(UPLOAD_DIR, { recursive: true });
   fs.mkdirSync(TMP_DIR, { recursive: true });
+  fs.mkdirSync(NEST_CACHE_DIR, { recursive: true });
 }
 
 function readDimensionsSafe(buffer: Buffer, fallbackWidth = 1600, fallbackHeight = 1067) {
@@ -437,6 +467,34 @@ function titleFromFilename(name: string): string {
   return cleaned.slice(0, 120);
 }
 
+const HEIC_FTYP_BRANDS = new Set([
+  'heic',
+  'heix',
+  'hevc',
+  'hevx',
+  'heim',
+  'heis',
+  'hevm',
+  'hevs',
+  'mif1',
+  'msf1',
+]);
+
+function isAllowedHeicSignature(buf: Buffer): boolean {
+  if (buf.length < 16) return false;
+  if (buf.subarray(4, 8).toString('ascii') !== 'ftyp') return false;
+  const majorBrand = buf.subarray(8, 12).toString('ascii').toLowerCase();
+  if (HEIC_FTYP_BRANDS.has(majorBrand)) return true;
+
+  const boxSize = buf.readUInt32BE(0);
+  const scanEnd = Math.min(buf.length, boxSize >= 16 && boxSize <= 256 ? boxSize : 64);
+  for (let offset = 16; offset + 4 <= scanEnd; offset += 4) {
+    const brand = buf.subarray(offset, offset + 4).toString('ascii').toLowerCase();
+    if (HEIC_FTYP_BRANDS.has(brand)) return true;
+  }
+  return false;
+}
+
 function isAllowedImageSignature(buf: Buffer, ext: string): boolean {
   if (buf.length < 12) return false;
   if (ext === '.jpg' || ext === '.jpeg') {
@@ -457,29 +515,187 @@ function isAllowedImageSignature(buf: Buffer, ext: string): boolean {
   if (ext === '.avif') {
     return buf.subarray(4, 8).toString('ascii') === 'ftyp';
   }
+  if (ext === '.heic' || ext === '.heif') {
+    return isAllowedHeicSignature(buf);
+  }
   return false;
+}
+
+function detectStandardImageExt(buf: Buffer): string | null {
+  if (isAllowedImageSignature(buf, '.jpg')) return '.jpg';
+  if (isAllowedImageSignature(buf, '.png')) return '.png';
+  if (isAllowedImageSignature(buf, '.webp')) return '.webp';
+  if (isAllowedImageSignature(buf, '.gif')) return '.gif';
+  if (isAllowedImageSignature(buf, '.avif') && !isAllowedHeicSignature(buf)) return '.avif';
+  return null;
+}
+
+async function convertHeicToJpegBuffer(buffer: Buffer, stagedPath?: string): Promise<Buffer | null> {
+  ensureDirs();
+  const workDir = path.resolve(TMP_DIR, `heic-${crypto.randomUUID()}`);
+  if (!workDir.startsWith(TMP_DIR + path.sep)) {
+    throw new Error('Invalid conversion directory');
+  }
+
+  fs.mkdirSync(workDir, { recursive: true });
+  const outputPath = path.join(workDir, 'output.jpg');
+
+  const pickConvertedJpeg = (): Buffer | null => {
+    try {
+      if (fs.existsSync(outputPath) && fs.statSync(outputPath).size > 0) {
+        const direct = fs.readFileSync(outputPath);
+        if (isAllowedImageSignature(direct, '.jpg')) return direct;
+      }
+      const candidates = fs
+        .readdirSync(workDir)
+        .filter((name) => /\.(jpe?g)$/i.test(name) && !/(depth|aux|matte|gain)/i.test(name))
+        .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+      for (const candidate of candidates) {
+        const full = path.resolve(workDir, candidate);
+        if (!full.startsWith(workDir + path.sep)) continue;
+        if (fs.statSync(full).size <= 0) continue;
+        const data = fs.readFileSync(full);
+        if (isAllowedImageSignature(data, '.jpg')) return data;
+      }
+    } catch {
+      // Fall through to next converter tier
+    }
+    return null;
+  };
+
+  try {
+    let sourcePath = path.join(workDir, 'input.heic');
+    if (stagedPath) {
+      const resolvedStaged = path.resolve(stagedPath);
+      if (resolvedStaged.startsWith(TMP_DIR + path.sep) && fs.existsSync(resolvedStaged)) {
+        sourcePath = resolvedStaged;
+      } else {
+        fs.writeFileSync(sourcePath, buffer);
+      }
+    } else {
+      fs.writeFileSync(sourcePath, buffer);
+    }
+
+    // Tier 1: Native libheif-tools (heif-convert) — primary fast path in multi-arch Docker
+    try {
+      await execFileAsync('heif-convert', ['-q', '92', sourcePath, outputPath], {
+        timeout: 30000,
+        maxBuffer: 2 * 1024 * 1024,
+      });
+      const result = pickConvertedJpeg();
+      if (result) return result;
+    } catch {
+      // Fall through to Tier 2
+    }
+
+    // Tier 2: ImageMagick (convert) — native CLI fallback when libheif is bundled with ImageMagick
+    try {
+      await execFileAsync(
+        'convert',
+        [`${sourcePath}[0]`, '-auto-orient', '-quality', '92', outputPath],
+        {
+          timeout: 30000,
+          maxBuffer: 2 * 1024 * 1024,
+        }
+      );
+      const result = pickConvertedJpeg();
+      if (result) return result;
+    } catch {
+      // Fall through to Tier 3
+    }
+
+    // Tier 3: Pure-JS/WASM fallback (heic-convert) when no system HEIC CLI is installed
+    try {
+      const mod = (await import('heic-convert')) as {
+        default?: (opts: {
+          buffer: Buffer | Uint8Array;
+          format: 'JPEG' | 'PNG';
+          quality?: number;
+        }) => Promise<Buffer | Uint8Array>;
+      };
+      const convertFn = mod.default;
+      if (typeof convertFn === 'function') {
+        const rawOut = await convertFn({ buffer, format: 'JPEG', quality: 0.92 });
+        const outBuf = Buffer.isBuffer(rawOut) ? rawOut : Buffer.from(rawOut);
+        if (isAllowedImageSignature(outBuf, '.jpg')) return outBuf;
+      }
+    } catch (err) {
+      console.warn('HEIC WASM conversion failed:', err instanceof Error ? err.message : err);
+    }
+
+    return null;
+  } finally {
+    try {
+      fs.rmSync(workDir, { recursive: true, force: true });
+    } catch {
+      // ignore temp cleanup error
+    }
+  }
 }
 
 async function saveImageBuffer(
   buffer: Buffer,
   originalName: string,
   galleryIds: string[],
-  source: PhotoSource
-): Promise<PhotoItem | null> {
-  const ext = path.extname(originalName).toLowerCase();
-  if (!ALLOWED_IMAGE_EXTENSIONS.has(ext)) return null;
-  if (!isAllowedImageSignature(buffer, ext)) return null;
+  source: PhotoSource,
+  stagedPath?: string
+): Promise<{ item: PhotoItem; converted: boolean } | { item: null; reason: string }> {
+  const rawExt = path.extname(originalName).toLowerCase();
+  const isHeicByExt = ALLOWED_HEIC_EXTENSIONS.has(rawExt);
+  const isHeicBySig = isAllowedHeicSignature(buffer);
+
+  let finalBuffer = buffer;
+  let storeExt = rawExt;
+  let converted = false;
+  let preExtractedExif: PhotoExif | undefined;
+
+  if (isHeicByExt || isHeicBySig) {
+    if (isHeicBySig) {
+      preExtractedExif = await extractExifSafe(buffer);
+      const convertedBuf = await convertHeicToJpegBuffer(buffer, stagedPath);
+      if (!convertedBuf) {
+        return { item: null, reason: 'Could not decode HEIC/HEIF image' };
+      }
+      finalBuffer = convertedBuf;
+      storeExt = '.jpg';
+      converted = true;
+    } else {
+      // Some iOS share sheets already transcode to JPEG while keeping a .heic filename
+      const detected = detectStandardImageExt(buffer);
+      if (!detected) {
+        return { item: null, reason: 'Invalid or corrupted HEIC/HEIF image' };
+      }
+      storeExt = detected;
+    }
+  } else {
+    if (!ALLOWED_STANDARD_IMAGE_EXTENSIONS.has(storeExt)) {
+      const detected = detectStandardImageExt(buffer);
+      if (!detected) {
+        return {
+          item: null,
+          reason: rawExt ? `Unsupported file format (${rawExt})` : 'Unsupported image format',
+        };
+      }
+      storeExt = detected;
+    } else if (!isAllowedImageSignature(buffer, storeExt)) {
+      const detected = detectStandardImageExt(buffer);
+      if (!detected) {
+        return { item: null, reason: 'Invalid or corrupted image file' };
+      }
+      storeExt = detected;
+    }
+  }
 
   const id = `img-${crypto.randomUUID()}`;
-  const storedName = `${id}${ext}`;
+  const storedName = `${id}${storeExt}`;
   const targetPath = path.resolve(UPLOAD_DIR, storedName);
   if (!targetPath.startsWith(UPLOAD_DIR + path.sep)) {
     throw new Error('Invalid destination path');
   }
 
-  fs.writeFileSync(targetPath, buffer);
-  const { width, height } = readDimensionsSafe(buffer);
-  const exif = await extractExifSafe(buffer);
+  fs.writeFileSync(targetPath, finalBuffer);
+  const { width, height } = readDimensionsSafe(finalBuffer);
+  const exif = preExtractedExif ?? (await extractExifSafe(finalBuffer));
 
   const photo: PhotoItem = {
     id,
@@ -490,13 +706,13 @@ async function saveImageBuffer(
     width,
     height,
     aspectRatio: Number((width / Math.max(height, 1)).toFixed(4)),
-    sizeBytes: buffer.length,
+    sizeBytes: finalBuffer.length,
     source,
     galleryIds,
     uploadedAt: new Date().toISOString(),
     exif,
   };
-  return photo;
+  return { item: photo, converted };
 }
 
 function isAllowedVideoSignature(buf: Buffer, ext: string): boolean {
@@ -778,6 +994,617 @@ function safeUnlinkUpload(photoUrl: string | undefined): void {
   }
 }
 
+interface NestPresetConfig {
+  maxImagePx: number;
+  jpegQScale: number;
+  imQuality: number;
+  maxVideoW: number;
+  videoFps: number;
+  videoCrf: number;
+  videoMaxRate: string;
+  videoBufSize: string;
+  audioBitrate: string;
+}
+
+const NEST_PRESETS: Record<NestQualityPreset, NestPresetConfig> = {
+  ultra_light: {
+    maxImagePx: 640,
+    jpegQScale: 9,
+    imQuality: 70,
+    maxVideoW: 480,
+    videoFps: 20,
+    videoCrf: 32,
+    videoMaxRate: '450k',
+    videoBufSize: '700k',
+    audioBitrate: '48k',
+  },
+  balanced: {
+    maxImagePx: 960,
+    jpegQScale: 6,
+    imQuality: 76,
+    maxVideoW: 640,
+    videoFps: 24,
+    videoCrf: 29,
+    videoMaxRate: '700k',
+    videoBufSize: '1000k',
+    audioBitrate: '64k',
+  },
+  crisp: {
+    maxImagePx: 1200,
+    jpegQScale: 4,
+    imQuality: 82,
+    maxVideoW: 720,
+    videoFps: 24,
+    videoCrf: 27,
+    videoMaxRate: '1000k',
+    videoBufSize: '1400k',
+    audioBitrate: '96k',
+  },
+};
+
+const NEST_MAX_CONCURRENT_TRANSCODES = 2;
+let activeNestTranscodes = 0;
+const nestTranscodeWaiters: Array<() => void> = [];
+const nestTranscodeInFlight = new Map<string, Promise<string | null>>();
+
+async function runWithNestSlot<T>(fn: () => Promise<T>): Promise<T> {
+  if (activeNestTranscodes >= NEST_MAX_CONCURRENT_TRANSCODES) {
+    await new Promise<void>((resolve) => nestTranscodeWaiters.push(resolve));
+  }
+  activeNestTranscodes += 1;
+  try {
+    return await fn();
+  } finally {
+    activeNestTranscodes -= 1;
+    const next = nestTranscodeWaiters.shift();
+    if (next) next();
+  }
+}
+
+function sanitizeNestCachePrefix(photoId: string): string {
+  return photoId.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64);
+}
+
+function safeUnlinkNestCacheForPhoto(photoId: string): void {
+  if (!fs.existsSync(NEST_CACHE_DIR)) return;
+  const prefix = `${sanitizeNestCachePrefix(photoId)}-`;
+  try {
+    for (const entry of fs.readdirSync(NEST_CACHE_DIR)) {
+      if (!entry.startsWith(prefix)) continue;
+      const resolved = path.resolve(NEST_CACHE_DIR, entry);
+      if (!resolved.startsWith(NEST_CACHE_DIR + path.sep)) continue;
+      try {
+        fs.unlinkSync(resolved);
+      } catch {
+        // ignore single file cleanup failure
+      }
+    }
+  } catch {
+    // ignore cache dir read failure
+  }
+}
+
+function getNestCacheMaxBytes(): number {
+  const mb = state.settings.nestCacheMaxMb ?? 500;
+  if (!Number.isFinite(mb) || mb <= 0) return 0;
+  return Math.round(Math.max(50, Math.min(4096, mb)) * 1024 * 1024);
+}
+
+function getNestCacheStats(): NestCacheStats {
+  ensureDirs();
+  let fileCount = 0;
+  let totalBytes = 0;
+  try {
+    for (const entry of fs.readdirSync(NEST_CACHE_DIR)) {
+      if (entry.startsWith('tmp-')) continue;
+      const resolved = path.resolve(NEST_CACHE_DIR, entry);
+      if (!resolved.startsWith(NEST_CACHE_DIR + path.sep)) continue;
+      try {
+        const st = fs.statSync(resolved);
+        if (st.isFile()) {
+          fileCount += 1;
+          totalBytes += st.size;
+        }
+      } catch {
+        // ignore vanished file
+      }
+    }
+  } catch {
+    // ignore read failure
+  }
+  return { fileCount, totalBytes, maxBytes: getNestCacheMaxBytes() };
+}
+
+function enforceNestCacheLimit(protectPath?: string): number {
+  const maxBytes = getNestCacheMaxBytes();
+  if (maxBytes <= 0) return 0;
+  ensureDirs();
+
+  const entries: Array<{ resolved: string; size: number; lastUsed: number }> = [];
+  let totalBytes = 0;
+  try {
+    for (const entry of fs.readdirSync(NEST_CACHE_DIR)) {
+      if (entry.startsWith('tmp-')) continue;
+      const resolved = path.resolve(NEST_CACHE_DIR, entry);
+      if (!resolved.startsWith(NEST_CACHE_DIR + path.sep)) continue;
+      try {
+        const st = fs.statSync(resolved);
+        if (!st.isFile()) continue;
+        totalBytes += st.size;
+        entries.push({
+          resolved,
+          size: st.size,
+          lastUsed: Math.max(st.atimeMs || 0, st.mtimeMs || 0),
+        });
+      } catch {
+        // ignore vanished file
+      }
+    }
+  } catch {
+    return 0;
+  }
+
+  if (totalBytes <= maxBytes) return 0;
+
+  const targetBytes = Math.floor(maxBytes * 0.9);
+  entries.sort((a, b) => a.lastUsed - b.lastUsed);
+  let evicted = 0;
+  for (const item of entries) {
+    if (totalBytes <= targetBytes) break;
+    if (protectPath && item.resolved === protectPath) continue;
+    try {
+      fs.unlinkSync(item.resolved);
+      totalBytes -= item.size;
+      evicted += 1;
+    } catch {
+      // ignore single eviction failure
+    }
+  }
+  return evicted;
+}
+
+function clearNestCache(): number {
+  ensureDirs();
+  let cleared = 0;
+  try {
+    for (const entry of fs.readdirSync(NEST_CACHE_DIR)) {
+      const resolved = path.resolve(NEST_CACHE_DIR, entry);
+      if (!resolved.startsWith(NEST_CACHE_DIR + path.sep)) continue;
+      try {
+        fs.unlinkSync(resolved);
+        cleared += 1;
+      } catch {
+        // ignore single file failure
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return cleared;
+}
+
+function resolvePhotoSourcePath(mediaUrl: string | undefined): string | null {
+  if (!mediaUrl || typeof mediaUrl !== 'string') return null;
+  if (mediaUrl.startsWith('/api/uploads/')) {
+    const rawName = mediaUrl.slice('/api/uploads/'.length);
+    const safeName = path.basename(rawName);
+    if (!safeName || safeName !== rawName || safeName.includes('..')) return null;
+    const ext = path.extname(safeName).toLowerCase();
+    if (!SERVABLE_MEDIA_EXTENSIONS.has(ext)) return null;
+    const resolved = path.resolve(UPLOAD_DIR, safeName);
+    if (!resolved.startsWith(UPLOAD_DIR + path.sep) || !fs.existsSync(resolved)) return null;
+    return resolved;
+  }
+  if (mediaUrl.startsWith('/src/assets/')) {
+    const rel = mediaUrl.slice('/src/assets/'.length);
+    if (!rel || rel.includes('..')) return null;
+    const resolved = path.resolve(ASSETS_DIR, rel);
+    const ext = path.extname(resolved).toLowerCase();
+    if (!SERVABLE_MEDIA_EXTENSIONS.has(ext)) return null;
+    if (!resolved.startsWith(ASSETS_DIR + path.sep) || !fs.existsSync(resolved)) return null;
+    return resolved;
+  }
+  return null;
+}
+
+async function detectImageExifRotationFilter(sourcePath: string): Promise<string | null> {
+  try {
+    const rot = await exifr.rotation(sourcePath);
+    if (!rot) return null;
+    if (rot.deg === 90) return 'transpose=1';
+    if (rot.deg === 180) return 'hflip,vflip';
+    if (rot.deg === 270) return 'transpose=2';
+  } catch {
+    // Ignore files without EXIF orientation
+  }
+  return null;
+}
+
+async function getOrBuildNestMedia(
+  photo: PhotoItem,
+  kind: 'media' | 'poster',
+  preset: NestQualityPreset,
+  stripAudio = true
+): Promise<{ filePath: string; contentType: string; fromCache: boolean; usedFallback: boolean } | null> {
+  ensureDirs();
+  const isVideoItemSource = photo.mediaType === 'video';
+  const wantsCrushedVideo = kind === 'media' && isVideoItemSource;
+
+  let sourcePath: string | null = null;
+  let sourceIsVideo = false;
+  if (kind === 'poster' && isVideoItemSource) {
+    sourcePath = resolvePhotoSourcePath(photo.posterUrl);
+    if (!sourcePath) {
+      sourcePath = resolvePhotoSourcePath(photo.url);
+      sourceIsVideo = true;
+    }
+  } else {
+    sourcePath = resolvePhotoSourcePath(photo.url);
+    sourceIsVideo = isVideoItemSource;
+  }
+  if (!sourcePath) return null;
+
+  let stat: fs.Stats;
+  try {
+    stat = fs.statSync(sourcePath);
+  } catch {
+    return null;
+  }
+
+  const outExt = wantsCrushedVideo ? '.mp4' : '.jpg';
+  const contentType = wantsCrushedVideo ? 'video/mp4' : 'image/jpeg';
+  const audioFlag = wantsCrushedVideo ? (stripAudio ? 'mute' : 'audio') : 'img';
+  const sigHash = crypto
+    .createHash('sha1')
+    .update(`${stat.size}:${Math.round(stat.mtimeMs)}:${sourcePath}:${audioFlag}`)
+    .digest('hex')
+    .slice(0, 10);
+  const cacheName = `${sanitizeNestCachePrefix(photo.id)}-${kind}-${preset}-${sigHash}${outExt}`;
+  const cachePath = path.resolve(NEST_CACHE_DIR, cacheName);
+  if (!cachePath.startsWith(NEST_CACHE_DIR + path.sep)) return null;
+
+  if (fs.existsSync(cachePath)) {
+    try {
+      const cacheStat = fs.statSync(cachePath);
+      if (cacheStat.size > 0) {
+        // Touch access time at most once per hour so LRU keeps active files without wearing SD cards
+        const lastUsed = Math.max(cacheStat.atimeMs || 0, cacheStat.mtimeMs || 0);
+        if (Date.now() - lastUsed > 3600_000) {
+          const now = new Date();
+          try {
+            fs.utimesSync(cachePath, now, now);
+          } catch {
+            // ignore utimes errors
+          }
+        }
+        return { filePath: cachePath, contentType, fromCache: true, usedFallback: false };
+      }
+    } catch {
+      // Rebuild below
+    }
+  }
+
+  const existingJob = nestTranscodeInFlight.get(cacheName);
+  if (existingJob) {
+    const builtPath = await existingJob;
+    return builtPath
+      ? { filePath: builtPath, contentType, fromCache: false, usedFallback: false }
+      : { filePath: sourcePath, contentType, fromCache: false, usedFallback: true };
+  }
+
+  const cfg = NEST_PRESETS[preset];
+  const job = runWithNestSlot(async (): Promise<string | null> => {
+    // Re-check cache after waiting for a transcode slot
+    if (fs.existsSync(cachePath)) {
+      try {
+        if (fs.statSync(cachePath).size > 0) return cachePath;
+      } catch {
+        // Proceed
+      }
+    }
+
+    const tmpOutPath = path.resolve(NEST_CACHE_DIR, `tmp-${crypto.randomUUID()}${outExt}`);
+    if (!tmpOutPath.startsWith(NEST_CACHE_DIR + path.sep)) return null;
+
+    const cleanupTmp = () => {
+      try {
+        if (fs.existsSync(tmpOutPath)) fs.unlinkSync(tmpOutPath);
+      } catch {
+        // ignore
+      }
+    };
+
+    try {
+      if (wantsCrushedVideo) {
+        const audioArgs = stripAudio
+          ? ['-an']
+          : ['-c:a', 'aac', '-ac', '1', '-b:a', cfg.audioBitrate];
+        await execFileAsync(
+          'ffmpeg',
+          [
+            '-y',
+            '-i',
+            sourcePath!,
+            '-t',
+            String(MAX_VIDEO_DURATION_SEC),
+            '-vf',
+            `scale='min(${cfg.maxVideoW},iw)':-2,fps=${cfg.videoFps}`,
+            '-c:v',
+            'libx264',
+            '-profile:v',
+            'main',
+            '-level',
+            '3.1',
+            '-preset',
+            'veryfast',
+            '-crf',
+            String(cfg.videoCrf),
+            '-maxrate',
+            cfg.videoMaxRate,
+            '-bufsize',
+            cfg.videoBufSize,
+            '-pix_fmt',
+            'yuv420p',
+            ...audioArgs,
+            '-sn',
+            '-dn',
+            '-movflags',
+            '+faststart',
+            '-map_metadata',
+            '-1',
+            tmpOutPath,
+          ],
+          { timeout: 120000, maxBuffer: 4 * 1024 * 1024 }
+        );
+      } else {
+        const filters: string[] = [];
+        if (!sourceIsVideo) {
+          const rotFilter = await detectImageExifRotationFilter(sourcePath!);
+          if (rotFilter) filters.push(rotFilter);
+        }
+        filters.push(
+          `scale='min(${cfg.maxImagePx},iw)':'min(${cfg.maxImagePx},ih)':force_original_aspect_ratio=decrease:force_divisible_by=2`
+        );
+        const vf = filters.join(',');
+        const ffArgs = sourceIsVideo
+          ? [
+              '-y',
+              '-ss',
+              Math.min(1, Math.max(0, (photo.durationSec || 2) / 3)).toFixed(2),
+              '-i',
+              sourcePath!,
+              '-frames:v',
+              '1',
+              '-vf',
+              vf,
+              '-q:v',
+              String(cfg.jpegQScale),
+              '-pix_fmt',
+              'yuvj420p',
+              '-map_metadata',
+              '-1',
+              tmpOutPath,
+            ]
+          : [
+              '-y',
+              '-i',
+              sourcePath!,
+              '-frames:v',
+              '1',
+              '-vf',
+              vf,
+              '-q:v',
+              String(cfg.jpegQScale),
+              '-pix_fmt',
+              'yuvj420p',
+              '-map_metadata',
+              '-1',
+              tmpOutPath,
+            ];
+
+        try {
+          await execFileAsync('ffmpeg', ffArgs, {
+            timeout: 25000,
+            maxBuffer: 2 * 1024 * 1024,
+          });
+        } catch {
+          if (!sourceIsVideo) {
+            await execFileAsync(
+              'convert',
+              [
+                `${sourcePath!}[0]`,
+                '-auto-orient',
+                '-resize',
+                `${cfg.maxImagePx}x${cfg.maxImagePx}>`,
+                '-strip',
+                '-quality',
+                String(cfg.imQuality),
+                tmpOutPath,
+              ],
+              { timeout: 25000, maxBuffer: 2 * 1024 * 1024 }
+            );
+          } else {
+            throw new Error('Video poster crush failed');
+          }
+        }
+      }
+
+      if (fs.existsSync(tmpOutPath) && fs.statSync(tmpOutPath).size > 0) {
+        fs.renameSync(tmpOutPath, cachePath);
+        enforceNestCacheLimit(cachePath);
+        return cachePath;
+      }
+      cleanupTmp();
+      return null;
+    } catch (err) {
+      cleanupTmp();
+      console.warn('Nest media crush failed, falling back to original:', err instanceof Error ? err.message : err);
+      return null;
+    }
+  });
+
+  nestTranscodeInFlight.set(cacheName, job);
+  try {
+    const builtPath = await job;
+    if (builtPath) {
+      return { filePath: builtPath, contentType, fromCache: false, usedFallback: false };
+    }
+    return { filePath: sourcePath, contentType, fromCache: false, usedFallback: true };
+  } finally {
+    nestTranscodeInFlight.delete(cacheName);
+  }
+}
+
+interface NestPrewarmJobState {
+  running: boolean;
+  total: number;
+  completed: number;
+  generated: number;
+  cached: number;
+  failed: number;
+  currentTitle: string | null;
+  preset: NestQualityPreset;
+  stoppedReason: 'completed' | 'cancelled' | 'disk_limit' | null;
+  startedAt: string | null;
+  finishedAt: string | null;
+}
+
+const nestPrewarmState: NestPrewarmJobState = {
+  running: false,
+  total: 0,
+  completed: 0,
+  generated: 0,
+  cached: 0,
+  failed: 0,
+  currentTitle: null,
+  preset: 'balanced',
+  stoppedReason: null,
+  startedAt: null,
+  finishedAt: null,
+};
+let nestPrewarmCancelRequested = false;
+
+function getNestPrewarmStatus(): NestPrewarmStatus {
+  return {
+    ...nestPrewarmState,
+    stats: getNestCacheStats(),
+  };
+}
+
+function buildNestPrewarmTasks(
+  photos: PhotoItem[],
+  videosMode: NestVideoMode
+): Array<{ photo: PhotoItem; kind: 'media' | 'poster' }> {
+  const tasks: Array<{ photo: PhotoItem; kind: 'media' | 'poster' }> = [];
+  for (const photo of photos) {
+    if (photo.mediaType === 'video') {
+      tasks.push({ photo, kind: 'poster' });
+      if (videosMode !== 'poster_only') {
+        tasks.push({ photo, kind: 'media' });
+      }
+    } else {
+      tasks.push({ photo, kind: 'media' });
+    }
+  }
+  return tasks;
+}
+
+function startNestPrewarm(): NestPrewarmStatus {
+  if (nestPrewarmState.running) {
+    return getNestPrewarmStatus();
+  }
+
+  const preset: NestQualityPreset = state.settings.nestQuality || 'balanced';
+  const videosMode: NestVideoMode = state.settings.nestVideosMode || 'crushed';
+  const stripAudio = state.settings.nestStripAudio ?? true;
+  const tasks = buildNestPrewarmTasks(state.photos.slice(), videosMode);
+
+  nestPrewarmCancelRequested = false;
+  nestPrewarmState.running = true;
+  nestPrewarmState.total = tasks.length;
+  nestPrewarmState.completed = 0;
+  nestPrewarmState.generated = 0;
+  nestPrewarmState.cached = 0;
+  nestPrewarmState.failed = 0;
+  nestPrewarmState.currentTitle = tasks[0]?.photo.title || null;
+  nestPrewarmState.preset = preset;
+  nestPrewarmState.stoppedReason = null;
+  nestPrewarmState.startedAt = new Date().toISOString();
+  nestPrewarmState.finishedAt = null;
+
+  void (async () => {
+    try {
+      for (const task of tasks) {
+        if (nestPrewarmCancelRequested) {
+          nestPrewarmState.stoppedReason = 'cancelled';
+          break;
+        }
+        const maxBytes = getNestCacheMaxBytes();
+        if (maxBytes > 0) {
+          const currentStats = getNestCacheStats();
+          if (currentStats.totalBytes >= Math.floor(maxBytes * 0.96)) {
+            nestPrewarmState.stoppedReason = 'disk_limit';
+            break;
+          }
+        }
+
+        nestPrewarmState.currentTitle = task.photo.title;
+        try {
+          const res = await getOrBuildNestMedia(task.photo, task.kind, preset, stripAudio);
+          if (!res || res.usedFallback) {
+            nestPrewarmState.failed += 1;
+          } else if (res.fromCache) {
+            nestPrewarmState.cached += 1;
+          } else {
+            nestPrewarmState.generated += 1;
+          }
+        } catch {
+          nestPrewarmState.failed += 1;
+        }
+        nestPrewarmState.completed += 1;
+      }
+
+      if (!nestPrewarmState.stoppedReason) {
+        nestPrewarmState.stoppedReason = nestPrewarmCancelRequested ? 'cancelled' : 'completed';
+      }
+    } finally {
+      nestPrewarmState.running = false;
+      nestPrewarmState.currentTitle = null;
+      nestPrewarmState.finishedAt = new Date().toISOString();
+    }
+  })();
+
+  return getNestPrewarmStatus();
+}
+
+function cancelNestPrewarm(): NestPrewarmStatus {
+  if (nestPrewarmState.running) {
+    nestPrewarmCancelRequested = true;
+  }
+  return getNestPrewarmStatus();
+}
+
+function prewarmPhotosInBackground(photos: PhotoItem[]): void {
+  if (photos.length === 0) return;
+  const preset: NestQualityPreset = state.settings.nestQuality || 'balanced';
+  const videosMode: NestVideoMode = state.settings.nestVideosMode || 'crushed';
+  const stripAudio = state.settings.nestStripAudio ?? true;
+  const tasks = buildNestPrewarmTasks(photos, videosMode);
+  void (async () => {
+    for (const task of tasks) {
+      const maxBytes = getNestCacheMaxBytes();
+      if (maxBytes > 0 && getNestCacheStats().totalBytes >= Math.floor(maxBytes * 0.96)) {
+        break;
+      }
+      try {
+        await getOrBuildNestMedia(task.photo, task.kind, preset, stripAudio);
+      } catch {
+        // Ignore single background pre-warm error
+      }
+    }
+  })();
+}
+
 function wmoConditionText(code: number): string {
   if (code === 0) return 'Clear';
   if (code === 1) return 'Mainly clear';
@@ -931,6 +1758,55 @@ function sanitizeSettingsPatch(patch: Record<string, unknown>, current: DisplayS
     next.pixelShiftIntervalSec = clampNum(patch.pixelShiftIntervalSec, 30, 600, current.pixelShiftIntervalSec);
   }
 
+  const nestQualities = new Set<NestQualityPreset>(['ultra_light', 'balanced', 'crisp']);
+  const nestVideoModes = new Set<NestVideoMode>(['crushed', 'poster_only']);
+  if (typeof patch.nestModeGlobal === 'boolean') next.nestModeGlobal = patch.nestModeGlobal;
+  if (typeof patch.nestAutoDetect === 'boolean') next.nestAutoDetect = patch.nestAutoDetect;
+  if (typeof patch.nestQuality === 'string' && nestQualities.has(patch.nestQuality as NestQualityPreset)) {
+    next.nestQuality = patch.nestQuality as NestQualityPreset;
+  }
+  if (patch.nestMaxPanels !== undefined) {
+    next.nestMaxPanels = Math.round(clampNum(patch.nestMaxPanels, 1, 5, current.nestMaxPanels ?? 2));
+  }
+  if (
+    typeof patch.nestVideosMode === 'string' &&
+    nestVideoModes.has(patch.nestVideosMode as NestVideoMode)
+  ) {
+    next.nestVideosMode = patch.nestVideosMode as NestVideoMode;
+  }
+  if (typeof patch.nestStripAudio === 'boolean') next.nestStripAudio = patch.nestStripAudio;
+  if (typeof patch.nestKenBurns === 'boolean') next.nestKenBurns = patch.nestKenBurns;
+  if (typeof patch.nestSimpleTransitions === 'boolean') {
+    next.nestSimpleTransitions = patch.nestSimpleTransitions;
+  }
+  if (patch.nestCacheMaxMb !== undefined) {
+    const rawMb = Number(patch.nestCacheMaxMb);
+    if (Number.isFinite(rawMb)) {
+      next.nestCacheMaxMb = rawMb <= 0 ? 0 : Math.round(Math.max(50, Math.min(4096, rawMb)));
+    }
+  }
+  if (typeof patch.nestPrewarmOnUpload === 'boolean') {
+    next.nestPrewarmOnUpload = patch.nestPrewarmOnUpload;
+  }
+  if (typeof patch.kioskHideControlBar === 'boolean') {
+    next.kioskHideControlBar = patch.kioskHideControlBar;
+  }
+  if (typeof patch.kioskDisableSwipes === 'boolean') {
+    next.kioskDisableSwipes = patch.kioskDisableSwipes;
+  }
+  if (typeof patch.kioskDisableBackdropBlur === 'boolean') {
+    next.kioskDisableBackdropBlur = patch.kioskDisableBackdropBlur;
+  }
+  if (typeof patch.kioskPauseWhenHidden === 'boolean') {
+    next.kioskPauseWhenHidden = patch.kioskPauseWhenHidden;
+  }
+  if (patch.kioskAutoRefreshHours !== undefined) {
+    const rawHours = Number(patch.kioskAutoRefreshHours);
+    if (Number.isFinite(rawHours)) {
+      next.kioskAutoRefreshHours = rawHours <= 0 ? 0 : Math.round(Math.max(1, Math.min(24, rawHours)));
+    }
+  }
+
   return next;
 }
 
@@ -947,17 +1823,24 @@ const upload = multer({
     },
   }),
   limits: {
-    fileSize: MAX_SINGLE_FILE_BYTES,
+    fileSize: MAX_ZIP_FILE_BYTES,
     files: MAX_UPLOAD_FILES,
   },
-  fileFilter: (_req, file, cb) => {
-    const ext = path.extname(file.originalname).toLowerCase();
+  fileFilter: (req, file, cb) => {
+    const ext = path.extname(file.originalname || '').toLowerCase();
+    const mime = (file.mimetype || '').toLowerCase();
     const isAllowed =
       ALLOWED_MEDIA_EXTENSIONS.has(ext) ||
       ext === '.zip' ||
-      ALLOWED_MIME_TYPES.has((file.mimetype || '').toLowerCase());
+      (!ext && ALLOWED_MIME_TYPES.has(mime));
     if (!isAllowed) {
-      cb(new Error(`Unsupported file type: ${file.originalname}`));
+      const uploadReq = req as UploadRequest;
+      if (!uploadReq.skippedUploads) uploadReq.skippedUploads = [];
+      uploadReq.skippedUploads.push({
+        filename: path.basename(file.originalname || 'unknown').slice(0, 180),
+        reason: ext ? `Unsupported file format (${ext})` : 'Unsupported file type',
+      });
+      cb(null, false);
       return;
     }
     cb(null, true);
@@ -1054,7 +1937,7 @@ async function startServer(): Promise<void> {
       return;
     }
     const ext = path.extname(safeName).toLowerCase();
-    if (!ALLOWED_MEDIA_EXTENSIONS.has(ext)) {
+    if (!SERVABLE_MEDIA_EXTENSIONS.has(ext)) {
       res.status(400).json({ error: 'Unsupported file type' });
       return;
     }
@@ -1067,9 +1950,66 @@ async function startServer(): Promise<void> {
     res.sendFile(resolved);
   });
 
+  app.get('/api/nest-media/:id', async (req: Request, res: Response) => {
+    const id = String(req.params.id || '');
+    const photo = state.photos.find((p) => p.id === id);
+    if (!photo) {
+      res.status(404).json({ error: 'Media not found' });
+      return;
+    }
+    const kind: 'media' | 'poster' = req.query.kind === 'poster' ? 'poster' : 'media';
+    const rawPreset = typeof req.query.preset === 'string' ? req.query.preset : '';
+    const preset: NestQualityPreset =
+      rawPreset === 'ultra_light' || rawPreset === 'balanced' || rawPreset === 'crisp'
+        ? rawPreset
+        : state.settings.nestQuality || 'balanced';
+    const audioParam = typeof req.query.audio === 'string' ? req.query.audio : '';
+    const stripAudio =
+      audioParam === '1'
+        ? false
+        : audioParam === '0'
+        ? true
+        : (state.settings.nestStripAudio ?? true);
+
+    const result = await getOrBuildNestMedia(photo, kind, preset, stripAudio);
+    if (!result) {
+      res.status(404).json({ error: 'Media file not found' });
+      return;
+    }
+    res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+    res.type(result.contentType);
+    res.sendFile(result.filePath);
+  });
+
+  app.get('/api/nest-cache/stats', (_req: Request, res: Response) => {
+    res.json(getNestCacheStats());
+  });
+
+  app.delete('/api/nest-cache', (_req: Request, res: Response) => {
+    cancelNestPrewarm();
+    const clearedFiles = clearNestCache();
+    res.json({ ok: true, clearedFiles, stats: getNestCacheStats() });
+  });
+
+  app.get('/api/nest-cache/prewarm', (_req: Request, res: Response) => {
+    res.json(getNestPrewarmStatus());
+  });
+
+  app.post('/api/nest-cache/prewarm', (_req: Request, res: Response) => {
+    res.json(startNestPrewarm());
+  });
+
+  app.delete('/api/nest-cache/prewarm', (_req: Request, res: Response) => {
+    res.json(cancelNestPrewarm());
+  });
+
   app.patch('/api/settings', (req: Request, res: Response) => {
     const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    const prevCacheMaxMb = state.settings.nestCacheMaxMb ?? 500;
     state.settings = sanitizeSettingsPatch(body, state.settings);
+    if ((state.settings.nestCacheMaxMb ?? 500) !== prevCacheMaxMb) {
+      enforceNestCacheLimit();
+    }
     persistAndBroadcast('settings:updated', {
       settings: state.settings,
       version: state.version,
@@ -1218,7 +2158,8 @@ async function startServer(): Promise<void> {
 
   app.post('/api/upload', upload.array('files', MAX_UPLOAD_FILES), async (req: Request, res: Response) => {
     const files = (req.files as Express.Multer.File[]) || [];
-    if (files.length === 0) {
+    const preSkipped = ((req as UploadRequest).skippedUploads || []).slice();
+    if (files.length === 0 && preSkipped.length === 0) {
       res.status(400).json({ error: 'No files uploaded' });
       return;
     }
@@ -1241,18 +2182,32 @@ async function startServer(): Promise<void> {
     }
 
     const added: PhotoItem[] = [];
-    const skipped: string[] = [];
+    const skippedDetails: SkippedUploadDetail[] = [...preSkipped];
+    const recordSkip = (filename: string, reason: string) => {
+      skippedDetails.push({
+        filename: path.basename(filename || 'unknown').slice(0, 180),
+        reason,
+      });
+    };
+    let convertedCount = 0;
     let trimmedCount = 0;
 
     try {
       for (const file of files) {
-        const ext = path.extname(file.originalname).toLowerCase();
+        const ext = path.extname(file.originalname || '').toLowerCase();
+        const displayName = path.basename(file.originalname || 'unknown').slice(0, 180);
+
+        if (ext !== '.zip' && file.size > MAX_SINGLE_FILE_BYTES) {
+          recordSkip(displayName, 'Exceeds 150 MB file limit');
+          continue;
+        }
+
         if (ext === '.zip') {
           try {
             const zip = new AdmZip(file.path);
             const entries = zip.getEntries();
             if (entries.length > MAX_ZIP_ENTRIES * 2) {
-              skipped.push(`${file.originalname} (archive has too many entries)`);
+              recordSkip(displayName, 'Archive contains too many entries');
               continue;
             }
             let extractedCount = 0;
@@ -1260,17 +2215,28 @@ async function startServer(): Promise<void> {
             for (const entry of entries) {
               if (entry.isDirectory) continue;
               const entryName = entry.entryName;
-              if (entryName.includes('__MACOSX') || path.basename(entryName).startsWith('.')) {
+              const entryBase = path.basename(entryName);
+              if (
+                entryName.includes('__MACOSX') ||
+                entryBase.startsWith('.') ||
+                IGNORED_ZIP_BASENAMES.has(entryBase.toLowerCase())
+              ) {
                 continue;
               }
-              const entryExt = path.extname(entryName).toLowerCase();
-              if (!ALLOWED_MEDIA_EXTENSIONS.has(entryExt)) continue;
+              const entryExt = path.extname(entryBase).toLowerCase();
+              if (!ALLOWED_MEDIA_EXTENSIONS.has(entryExt)) {
+                recordSkip(
+                  entryBase,
+                  entryExt ? `Unsupported file format in ZIP (${entryExt})` : 'Unsupported file in ZIP'
+                );
+                continue;
+              }
               if (entry.header.size > MAX_ZIP_ENTRY_BYTES) {
-                skipped.push(`${path.basename(entryName)} (exceeds size limit)`);
+                recordSkip(entryBase, 'Exceeds 100 MB ZIP entry limit');
                 continue;
               }
               if (extractedCount >= MAX_ZIP_ENTRIES || totalBytes + entry.header.size > MAX_ZIP_TOTAL_BYTES) {
-                skipped.push(`${path.basename(entryName)} (archive extraction limit reached)`);
+                recordSkip(entryBase, 'ZIP extraction limit reached');
                 break;
               }
               const buf = entry.getData();
@@ -1280,46 +2246,48 @@ async function startServer(): Promise<void> {
                 if (!entryTmp.startsWith(TMP_DIR + path.sep)) continue;
                 try {
                   fs.writeFileSync(entryTmp, buf);
-                  const savedVid = await saveVideoFile(entryTmp, path.basename(entryName), galleryIds, sourceParam);
+                  const savedVid = await saveVideoFile(entryTmp, entryBase, galleryIds, sourceParam);
                   if (savedVid) {
                     added.push(savedVid.item);
                     if (savedVid.trimmed) trimmedCount += 1;
                     extractedCount += 1;
                   } else {
-                    skipped.push(path.basename(entryName));
+                    recordSkip(entryBase, 'Invalid or unsupported video codec');
                   }
                 } finally {
                   safeUnlinkTmp(entryTmp);
                 }
               } else {
-                const saved = await saveImageBuffer(buf, path.basename(entryName), galleryIds, sourceParam);
-                if (saved) {
-                  added.push(saved);
+                const saved = await saveImageBuffer(buf, entryBase, galleryIds, sourceParam);
+                if (saved.item) {
+                  added.push(saved.item);
+                  if (saved.converted) convertedCount += 1;
                   extractedCount += 1;
                 } else {
-                  skipped.push(path.basename(entryName));
+                  recordSkip(entryBase, saved.reason);
                 }
               }
             }
           } catch (err) {
             console.warn('ZIP extraction failed:', err);
-            skipped.push(`${file.originalname} (invalid zip archive)`);
+            recordSkip(displayName, 'Invalid or corrupted ZIP archive');
           }
         } else if (ALLOWED_VIDEO_EXTENSIONS.has(ext)) {
-          const savedVid = await saveVideoFile(file.path, file.originalname, galleryIds, sourceParam);
+          const savedVid = await saveVideoFile(file.path, displayName, galleryIds, sourceParam);
           if (savedVid) {
             added.push(savedVid.item);
             if (savedVid.trimmed) trimmedCount += 1;
           } else {
-            skipped.push(file.originalname);
+            recordSkip(displayName, 'Invalid or unsupported video file');
           }
         } else {
           const buf = fs.readFileSync(file.path);
-          const saved = await saveImageBuffer(buf, file.originalname, galleryIds, sourceParam);
-          if (saved) {
-            added.push(saved);
+          const saved = await saveImageBuffer(buf, displayName, galleryIds, sourceParam, file.path);
+          if (saved.item) {
+            added.push(saved.item);
+            if (saved.converted) convertedCount += 1;
           } else {
-            skipped.push(file.originalname);
+            recordSkip(displayName, saved.reason);
           }
         }
       }
@@ -1332,13 +2300,18 @@ async function startServer(): Promise<void> {
     if (added.length > 0) {
       state.photos.unshift(...added);
       persistAndBroadcast('library:updated', publicState());
+      if (state.settings.nestPrewarmOnUpload) {
+        prewarmPhotosInBackground(added);
+      }
     }
 
     res.status(201).json({
       addedCount: added.length,
+      convertedCount,
       trimmedCount,
       added,
-      skipped,
+      skipped: skippedDetails.map((s) => `${s.filename} (${s.reason})`),
+      skippedDetails,
     });
   });
 
@@ -1390,6 +2363,7 @@ async function startServer(): Promise<void> {
     for (const photo of removed) {
       safeUnlinkUpload(photo.url);
       safeUnlinkUpload(photo.posterUrl);
+      safeUnlinkNestCacheForPhoto(photo.id);
     }
     state.photos = state.photos.filter((p) => !idSet.has(p.id));
     persistAndBroadcast('library:updated', publicState());
@@ -1405,6 +2379,7 @@ async function startServer(): Promise<void> {
     }
     safeUnlinkUpload(target.url);
     safeUnlinkUpload(target.posterUrl);
+    safeUnlinkNestCacheForPhoto(target.id);
     state.photos = state.photos.filter((p) => p.id !== id);
     persistAndBroadcast('library:updated', publicState());
     res.json({ ok: true });
@@ -1541,6 +2516,14 @@ async function startServer(): Promise<void> {
   app.use((err: Error, _req: Request, res: Response, _next: NextFunction) => {
     console.error('Server error:', err.message);
     if (err instanceof multer.MulterError) {
+      if (err.code === 'LIMIT_FILE_SIZE') {
+        res.status(400).json({ error: 'File exceeds the maximum upload size limit' });
+        return;
+      }
+      if (err.code === 'LIMIT_FILE_COUNT') {
+        res.status(400).json({ error: `Too many files in one request (max ${MAX_UPLOAD_FILES})` });
+        return;
+      }
       res.status(400).json({ error: err.message });
       return;
     }
@@ -1550,7 +2533,7 @@ async function startServer(): Promise<void> {
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: { middlewareMode: true, allowedHosts: true },
       appType: 'spa',
     });
     app.use(vite.middlewares);

@@ -1,5 +1,12 @@
 import React from 'react';
-import { Monitor, Pause, Play, RefreshCw, Shuffle, SkipForward } from 'lucide-react';
+import {
+  Monitor,
+  Pause,
+  Play,
+  RefreshCw,
+  Shuffle,
+  SkipForward,
+} from 'lucide-react';
 import type {
   AspectRatioMode,
   DisplaySettings,

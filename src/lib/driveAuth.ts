@@ -271,14 +271,18 @@ export async function downloadDriveMediaAsFile(
     'image/webp': '.webp',
     'image/gif': '.gif',
     'image/avif': '.avif',
+    'image/heic': '.heic',
+    'image/heif': '.heif',
+    'image/heic-sequence': '.heic',
+    'image/heif-sequence': '.heif',
     'video/mp4': '.mp4',
     'video/quicktime': '.mov',
     'video/webm': '.webm',
     'video/x-m4v': '.m4v',
   };
-  const hasExt = /\.(jpe?g|png|webp|gif|avif|mp4|mov|webm|m4v)$/i.test(driveFile.name);
+  const hasExt = /\.(jpe?g|png|webp|gif|avif|heic|heif|mp4|mov|webm|m4v)$/i.test(driveFile.name);
   const filename = hasExt
     ? driveFile.name
-    : `${driveFile.name}${extFromMime[driveFile.mimeType] || '.jpg'}`;
+    : `${driveFile.name}${extFromMime[(driveFile.mimeType || '').toLowerCase()] || '.jpg'}`;
   return new File([blob], filename, { type: driveFile.mimeType || blob.type || 'image/jpeg' });
 }

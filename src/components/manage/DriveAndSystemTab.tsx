@@ -1,6 +1,8 @@
 import React, { useEffect, useState } from 'react';
 import {
+  AlertCircle,
   Check,
+  CheckCircle2,
   ChevronRight,
   Copy,
   Download,
@@ -8,6 +10,7 @@ import {
   LogOut,
   Play,
   RefreshCw,
+  X,
 } from 'lucide-react';
 import { api } from '../../lib/api';
 import {
@@ -68,6 +71,12 @@ export const DriveAndSystemTab: React.FC<DriveAndSystemTabProps> = ({
   const [targetGalleryId, setTargetGalleryId] = useState<string>('');
   const [importing, setImporting] = useState(false);
   const [importProgress, setImportProgress] = useState<{ done: number; total: number } | null>(null);
+  const [importReport, setImportReport] = useState<{
+    added: number;
+    converted: number;
+    trimmed: number;
+    skipped: Array<{ filename: string; reason: string }>;
+  } | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
   const currentOrigin = typeof window !== 'undefined' ? window.location.origin : '';
@@ -170,35 +179,87 @@ export const DriveAndSystemTab: React.FC<DriveAndSystemTabProps> = ({
     if (!token || selectedIds.size === 0) return;
     const toImport = media.filter((item) => selectedIds.has(item.id));
     setImporting(true);
+    setImportReport(null);
     setImportProgress({ done: 0, total: toImport.length });
     const galleryIds = targetGalleryId ? [targetGalleryId] : [];
     let totalAdded = 0;
+    let totalConverted = 0;
     let totalTrimmed = 0;
+    const skippedItems: Array<{ filename: string; reason: string }> = [];
+    let sessionExpired = false;
 
     try {
       for (let i = 0; i < toImport.length; i += 1) {
-        const file = await downloadDriveMediaAsFile(token, toImport[i]);
-        const res = await api.uploadFiles([file], galleryIds, 'drive');
-        totalAdded += res.addedCount;
-        totalTrimmed += res.trimmedCount || 0;
-        setImportProgress({ done: i + 1, total: toImport.length });
+        const driveItem = toImport[i];
+        try {
+          const file = await downloadDriveMediaAsFile(token, driveItem);
+          const res = await api.uploadFiles([file], galleryIds, 'drive');
+          totalAdded += res.addedCount;
+          totalConverted += res.convertedCount || 0;
+          totalTrimmed += res.trimmedCount || 0;
+          if (res.skippedDetails && res.skippedDetails.length > 0) {
+            skippedItems.push(...res.skippedDetails);
+          } else if (res.skipped && res.skipped.length > 0) {
+            for (const label of res.skipped) {
+              skippedItems.push({ filename: label, reason: 'Unsupported or invalid media file' });
+            }
+          } else if (res.addedCount === 0) {
+            skippedItems.push({ filename: driveItem.name, reason: 'Unsupported or invalid media file' });
+          }
+        } catch (err) {
+          if (err instanceof Error && err.message === 'UNAUTHORIZED') {
+            sessionExpired = true;
+            setToken(null);
+            setDriveUser(null);
+            setAuthError('Your Google Drive session expired during import. Please sign in again.');
+            break;
+          }
+          skippedItems.push({
+            filename: driveItem.name,
+            reason: err instanceof Error ? err.message : 'Download or upload failed',
+          });
+        } finally {
+          setImportProgress({ done: i + 1, total: toImport.length });
+        }
       }
-      await onRefresh();
-      setSelectedIds(new Set());
-      const trimNote =
-        totalTrimmed > 0
-          ? ` (${totalTrimmed} video${totalTrimmed === 1 ? '' : 's'} trimmed to 30s)`
-          : '';
-      onToast(
-        `Imported ${totalAdded} item${totalAdded === 1 ? '' : 's'} from Google Drive into your local library${trimNote}.`
-      );
-    } catch (err) {
-      if (err instanceof Error && err.message === 'UNAUTHORIZED') {
-        setToken(null);
-        setDriveUser(null);
-        setAuthError('Your Google Drive session expired during import. Please sign in again.');
-      } else {
-        onToast(err instanceof Error ? err.message : 'Google Drive import failed.', 'error');
+
+      if (totalAdded > 0) {
+        await onRefresh();
+      }
+      if (!sessionExpired) {
+        setSelectedIds(new Set());
+      }
+      if (totalAdded > 0 || skippedItems.length > 0) {
+        setImportReport({
+          added: totalAdded,
+          converted: totalConverted,
+          trimmed: totalTrimmed,
+          skipped: skippedItems,
+        });
+      }
+
+      if (!sessionExpired) {
+        const notes: string[] = [];
+        if (totalConverted > 0) {
+          notes.push(`${totalConverted} converted from HEIC`);
+        }
+        if (totalTrimmed > 0) {
+          notes.push(`${totalTrimmed} video${totalTrimmed === 1 ? '' : 's'} trimmed to 30s`);
+        }
+        if (skippedItems.length > 0) {
+          notes.push(`${skippedItems.length} skipped`);
+        }
+        const suffix = notes.length > 0 ? ` (${notes.join(', ')})` : '';
+        if (totalAdded > 0) {
+          onToast(
+            `Imported ${totalAdded} item${totalAdded === 1 ? '' : 's'} from Google Drive${suffix}.`
+          );
+        } else if (skippedItems.length > 0) {
+          onToast(
+            `Could not import ${skippedItems.length} selected file${skippedItems.length === 1 ? '' : 's'} from Google Drive.`,
+            'error'
+          );
+        }
       }
     } finally {
       setImporting(false);
@@ -425,6 +486,71 @@ export const DriveAndSystemTab: React.FC<DriveAndSystemTabProps> = ({
                 </button>
               </div>
             </div>
+
+            {importReport && (
+              <div className="px-4 py-3 border-b border-[#222226] bg-[#0e0e10] space-y-2.5">
+                <div className="flex items-center justify-between gap-3">
+                  <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs">
+                    {importReport.skipped.length > 0 ? (
+                      <AlertCircle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                    ) : (
+                      <CheckCircle2 className="w-3.5 h-3.5 text-[#e5a93b] shrink-0" />
+                    )}
+                    <span className="text-[#f4f4f5] font-medium">Drive Import Summary</span>
+                    <span className="text-[#52525b]" aria-hidden="true">·</span>
+                    <span className="font-[var(--font-mono)] text-[#a1a1aa] tabular-nums">
+                      {importReport.added} imported
+                    </span>
+                    {importReport.converted > 0 && (
+                      <>
+                        <span className="text-[#52525b]" aria-hidden="true">·</span>
+                        <span className="font-[var(--font-mono)] text-[#e5a93b] tabular-nums">
+                          {importReport.converted} converted from HEIC
+                        </span>
+                      </>
+                    )}
+                    {importReport.trimmed > 0 && (
+                      <>
+                        <span className="text-[#52525b]" aria-hidden="true">·</span>
+                        <span className="font-[var(--font-mono)] text-[#a1a1aa] tabular-nums">
+                          {importReport.trimmed} trimmed to 30s
+                        </span>
+                      </>
+                    )}
+                    {importReport.skipped.length > 0 && (
+                      <>
+                        <span className="text-[#52525b]" aria-hidden="true">·</span>
+                        <span className="font-[var(--font-mono)] text-red-400 tabular-nums">
+                          {importReport.skipped.length} skipped
+                        </span>
+                      </>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setImportReport(null)}
+                    aria-label="Dismiss Drive import summary"
+                    className="p-1 rounded text-[#71717a] hover:text-[#f4f4f5] cursor-pointer shrink-0"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+
+                {importReport.skipped.length > 0 && (
+                  <ul className="max-h-40 overflow-y-auto divide-y divide-[#1d1d21] border-t border-[#1d1d21] pt-1">
+                    {importReport.skipped.map((entry, idx) => (
+                      <li
+                        key={`${entry.filename}-${idx}`}
+                        className="py-1.5 flex items-center justify-between gap-3 text-xs"
+                      >
+                        <span className="text-[#e4e4e7] truncate">{entry.filename}</span>
+                        <span className="text-red-400/90 shrink-0 text-right">{entry.reason}</span>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            )}
 
             <div className="p-4 space-y-5">
               {loadingFolder ? (

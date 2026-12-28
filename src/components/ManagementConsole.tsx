@@ -8,11 +8,14 @@ import { OverlaysTab } from './manage/OverlaysTab';
 import { SettingsFooter } from './manage/SettingsFooter';
 
 export type ManageTabId = 'galleries' | 'display' | 'overlays' | 'drive';
+export type OverlaysSubTabId = 'overlays' | 'kiosk';
 
 interface ManagementConsoleProps {
   open: boolean;
   activeTab: ManageTabId;
+  overlaysSubTab: OverlaysSubTabId;
   onTabChange: (tab: ManageTabId) => void;
+  onOverlaysSubTabChange: (sub: OverlaysSubTabId) => void;
   onClose: () => void;
   state: AppState;
   weather: WeatherData | null;
@@ -32,7 +35,9 @@ const TABS: Array<{ id: ManageTabId; label: string }> = [
 export const ManagementConsole: React.FC<ManagementConsoleProps> = ({
   open,
   activeTab,
+  overlaysSubTab,
   onTabChange,
+  onOverlaysSubTabChange,
   onClose,
   state,
   weather,
@@ -140,6 +145,8 @@ export const ManagementConsole: React.FC<ManagementConsoleProps> = ({
             <OverlaysTab
               settings={state.settings}
               weather={weather}
+              subTab={overlaysSubTab}
+              onSubTabChange={onOverlaysSubTabChange}
               onUpdateSettings={onUpdateSettings}
               onToast={onToast}
             />

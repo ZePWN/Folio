@@ -3,29 +3,56 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { useCallback, useEffect, useRef, useState } from 'react';
-import { ManagementConsole } from './components/ManagementConsole';
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import type { ManageTabId } from './components/ManagementConsole';
 import { SlideshowCanvas } from './components/SlideshowCanvas';
 import { api, normalizeAppState, resolveAppUrl } from './lib/api';
 import { DEFAULT_SETTINGS } from './shared/types';
 import type { AppState, DisplaySettings, RemoteCommandType, WeatherData } from './shared/types';
 
-function readTabFromHash(): { open: boolean; tab: ManageTabId } {
+const ManagementConsole = lazy(() =>
+  import('./components/ManagementConsole').then((m) => ({ default: m.ManagementConsole }))
+);
+
+export type OverlaysSubTabId = 'overlays' | 'kiosk';
+
+function readTabFromHash(): {
+  open: boolean;
+  tab: ManageTabId;
+  overlaysSubTab: OverlaysSubTabId;
+} {
   const hash = window.location.hash.replace(/^#\/?/, '').toLowerCase();
-  if (!hash.startsWith('manage')) return { open: false, tab: 'galleries' };
-  const [, sub] = hash.split('/');
+  if (!hash.startsWith('manage')) {
+    return { open: false, tab: 'galleries', overlaysSubTab: 'overlays' };
+  }
+  const [, sub, nested] = hash.split('/');
   const allowed: ManageTabId[] = ['galleries', 'display', 'overlays', 'drive'];
   if (sub && allowed.includes(sub as ManageTabId)) {
-    return { open: true, tab: sub as ManageTabId };
+    const overlaysSubTab: OverlaysSubTabId =
+      sub === 'overlays' && nested === 'kiosk' ? 'kiosk' : 'overlays';
+    return { open: true, tab: sub as ManageTabId, overlaysSubTab };
   }
-  return { open: true, tab: 'galleries' };
+  return { open: true, tab: 'galleries', overlaysSubTab: 'overlays' };
 }
 
 function readKioskFromSearch(): boolean {
   const params = new URLSearchParams(window.location.search);
   const val = params.get('kiosk')?.toLowerCase();
   return val === '1' || val === 'true';
+}
+
+function readNestFromSearch(): 'force_on' | 'force_off' | 'auto' {
+  const params = new URLSearchParams(window.location.search);
+  const mode = params.get('mode')?.toLowerCase();
+  const nest = params.get('nest')?.toLowerCase();
+  if (mode === 'nest' || nest === '1' || nest === 'true') return 'force_on';
+  if (mode === 'standard' || nest === '0' || nest === 'false') return 'force_off';
+  return 'auto';
+}
+
+function detectNestHubDevice(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  return /CrKey|Fuchsia/i.test(navigator.userAgent || '');
 }
 
 export default function App() {
@@ -40,9 +67,27 @@ export default function App() {
   const [loaded, setLoaded] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [weather, setWeather] = useState<WeatherData | null>(null);
-  const [managerOpen, setManagerOpen] = useState<boolean>(() => readTabFromHash().open);
-  const [activeTab, setActiveTab] = useState<ManageTabId>(() => readTabFromHash().tab);
   const [kioskMode] = useState<boolean>(() => readKioskFromSearch());
+  const [urlNestOverride] = useState<'force_on' | 'force_off' | 'auto'>(() => readNestFromSearch());
+  const [detectedNestHub] = useState<boolean>(() => detectNestHubDevice());
+
+  // Management UI is completely removed when kiosk mode is active
+  const [managerOpen, setManagerOpen] = useState<boolean>(() =>
+    readKioskFromSearch() ? false : readTabFromHash().open
+  );
+  const [activeTab, setActiveTab] = useState<ManageTabId>(() => readTabFromHash().tab);
+  const [overlaysSubTab, setOverlaysSubTab] = useState<OverlaysSubTabId>(
+    () => readTabFromHash().overlaysSubTab
+  );
+
+  const nestMode =
+    urlNestOverride === 'force_on'
+      ? true
+      : urlNestOverride === 'force_off'
+      ? false
+      : Boolean(state.settings.nestModeGlobal) ||
+        ((state.settings.nestAutoDetect ?? true) && detectedNestHub);
+
   const [lastCommand, setLastCommand] = useState<{ command: RemoteCommandType; at: number } | null>(
     null
   );
@@ -80,7 +125,7 @@ export default function App() {
 
     const connect = () => {
       if (disposed) return;
-      const role = managerOpen ? 'manager' : 'display';
+      const role = !kioskMode && managerOpen ? 'manager' : 'display';
       source = new EventSource(resolveAppUrl(`/api/events?role=${role}`));
 
       source.addEventListener('init', (ev) => {
@@ -154,7 +199,7 @@ export default function App() {
       source?.close();
       if (reconnectTimer) window.clearTimeout(reconnectTimer);
     };
-  }, [managerOpen]);
+  }, [kioskMode, managerOpen]);
 
   // Fetch local weather whenever enabled or coordinates/units change (and every 20 mins)
   useEffect(() => {
@@ -189,24 +234,40 @@ export default function App() {
     state.settings.weatherCity,
   ]);
 
-  // Keep hash route synced for direct bookmarking (e.g., #/manage on a phone)
+  // Keep hash route synced for direct bookmarking (ignored in kiosk mode)
   useEffect(() => {
+    if (kioskMode) return;
     const onHashChange = () => {
       const parsed = readTabFromHash();
       setManagerOpen(parsed.open);
       setActiveTab(parsed.tab);
+      setOverlaysSubTab(parsed.overlaysSubTab);
     };
     window.addEventListener('hashchange', onHashChange);
     return () => window.removeEventListener('hashchange', onHashChange);
-  }, []);
+  }, [kioskMode]);
 
-  const openManager = useCallback((tab?: string) => {
-    const allowed: ManageTabId[] = ['galleries', 'display', 'overlays', 'drive'];
-    const nextTab = tab && allowed.includes(tab as ManageTabId) ? (tab as ManageTabId) : 'galleries';
-    setActiveTab(nextTab);
-    setManagerOpen(true);
-    window.location.hash = `#/manage/${nextTab}`;
-  }, []);
+  const openManager = useCallback(
+    (tab?: string) => {
+      if (kioskMode) return;
+      const allowed: ManageTabId[] = ['galleries', 'display', 'overlays', 'drive'];
+      const [mainPart, subPart] = (tab || '').split('/');
+      const nextTab =
+        mainPart && allowed.includes(mainPart as ManageTabId)
+          ? (mainPart as ManageTabId)
+          : 'galleries';
+      const nextSub: OverlaysSubTabId =
+        nextTab === 'overlays' && subPart === 'kiosk' ? 'kiosk' : 'overlays';
+      setActiveTab(nextTab);
+      setOverlaysSubTab(nextSub);
+      setManagerOpen(true);
+      window.location.hash =
+        nextTab === 'overlays' && nextSub === 'kiosk'
+          ? '#/manage/overlays/kiosk'
+          : `#/manage/${nextTab}`;
+    },
+    [kioskMode]
+  );
 
   const closeManager = useCallback(() => {
     setManagerOpen(false);
@@ -217,7 +278,15 @@ export default function App() {
 
   const handleTabChange = useCallback((tab: ManageTabId) => {
     setActiveTab(tab);
+    if (tab !== 'overlays') {
+      setOverlaysSubTab('overlays');
+    }
     window.location.hash = `#/manage/${tab}`;
+  }, []);
+
+  const handleOverlaysSubTabChange = useCallback((sub: OverlaysSubTabId) => {
+    setOverlaysSubTab(sub);
+    window.location.hash = sub === 'kiosk' ? '#/manage/overlays/kiosk' : '#/manage/overlays';
   }, []);
 
   const handleUpdateSettings = useCallback(
@@ -302,23 +371,32 @@ export default function App() {
         onSelectGallery={handleSelectGallery}
         lastCommand={lastCommand}
         kioskMode={kioskMode}
+        nestMode={nestMode}
+        managerOpen={!kioskMode && managerOpen}
       />
 
-      <ManagementConsole
-        open={managerOpen}
-        activeTab={activeTab}
-        onTabChange={handleTabChange}
-        onClose={closeManager}
-        state={state}
-        weather={weather}
-        onUpdateSettings={handleUpdateSettings}
-        onSendCommand={handleSendCommand}
-        onRefresh={refreshState}
-        onToast={showToast}
-      />
+      {/* Management UI is completely omitted in kiosk mode and only loaded on demand otherwise */}
+      {!kioskMode && managerOpen && (
+        <Suspense fallback={<div className="fixed inset-0 z-40 bg-[#0b0b0c]" />}>
+          <ManagementConsole
+            open={managerOpen}
+            activeTab={activeTab}
+            overlaysSubTab={overlaysSubTab}
+            onTabChange={handleTabChange}
+            onOverlaysSubTabChange={handleOverlaysSubTabChange}
+            onClose={closeManager}
+            state={state}
+            weather={weather}
+            onUpdateSettings={handleUpdateSettings}
+            onSendCommand={handleSendCommand}
+            onRefresh={refreshState}
+            onToast={showToast}
+          />
+        </Suspense>
+      )}
 
-      {/* Minimal transient toast */}
-      {toast && (
+      {/* Minimal transient toast (not mounted in kiosk mode) */}
+      {!kioskMode && toast && (
         <div
           role="status"
           className={`fixed bottom-6 right-6 z-[90] px-4 py-2.5 rounded-lg text-sm shadow-2xl border transition-all ${

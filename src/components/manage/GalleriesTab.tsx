@@ -27,6 +27,64 @@ import {
 import type { DisplaySettings, Gallery, PhotoItem, PlaybackMode, ScheduleRule } from '../../shared/types';
 import { ConfirmModal } from '../ConfirmModal';
 import { EditGalleryModal } from './EditGalleryModal';
+import { UploadQueuePanel } from './UploadQueuePanel';
+import type { UploadQueueItem } from './UploadQueuePanel';
+
+const CLIENT_SUPPORTED_EXTENSIONS = new Set([
+  '.jpg',
+  '.jpeg',
+  '.png',
+  '.webp',
+  '.gif',
+  '.avif',
+  '.heic',
+  '.heif',
+  '.mp4',
+  '.mov',
+  '.webm',
+  '.m4v',
+  '.zip',
+]);
+const CLIENT_SUPPORTED_MIMES = new Set([
+  'image/jpeg',
+  'image/jpg',
+  'image/png',
+  'image/webp',
+  'image/gif',
+  'image/avif',
+  'image/heic',
+  'image/heif',
+  'image/heic-sequence',
+  'image/heif-sequence',
+  'video/mp4',
+  'video/quicktime',
+  'video/webm',
+  'video/x-m4v',
+  'application/zip',
+  'application/x-zip-compressed',
+]);
+const CLIENT_MAX_MEDIA_BYTES = 150 * 1024 * 1024;
+const CLIENT_MAX_ZIP_BYTES = 300 * 1024 * 1024;
+
+function getFileExtension(filename: string): string {
+  const dot = filename.lastIndexOf('.');
+  return dot >= 0 ? filename.slice(dot).toLowerCase() : '';
+}
+
+function precheckUploadFile(file: File): string | null {
+  const ext = getFileExtension(file.name || '');
+  const mime = (file.type || '').toLowerCase();
+  const isSupported =
+    CLIENT_SUPPORTED_EXTENSIONS.has(ext) || (!ext && CLIENT_SUPPORTED_MIMES.has(mime));
+  if (!isSupported) {
+    return ext ? `Unsupported file format (${ext})` : 'Unsupported file type';
+  }
+  const limit = ext === '.zip' ? CLIENT_MAX_ZIP_BYTES : CLIENT_MAX_MEDIA_BYTES;
+  if (file.size > limit) {
+    return ext === '.zip' ? 'Exceeds 300 MB ZIP archive limit' : 'Exceeds 150 MB file limit';
+  }
+  return null;
+}
 
 interface GalleriesTabProps {
   photos: PhotoItem[];
@@ -61,6 +119,19 @@ export const GalleriesTab: React.FC<GalleriesTabProps> = ({
   const [uploadTargetGallery, setUploadTargetGallery] = useState<string>('');
   const [dragging, setDragging] = useState(false);
   const [uploading, setUploading] = useState(false);
+  const [uploadQueue, setUploadQueue] = useState<UploadQueueItem[]>([]);
+  const pendingUploadsRef = useRef<Array<{ id: string; file: File; galleryIds: string[] }>>([]);
+  const isProcessingQueueRef = useRef(false);
+  const cancelQueueRef = useRef(false);
+  const activeAbortRef = useRef<AbortController | null>(null);
+  const batchStatsRef = useRef({
+    added: 0,
+    converted: 0,
+    trimmed: 0,
+    skipped: 0,
+    failed: 0,
+    targetGalleryId: '',
+  });
   const [search, setSearch] = useState('');
   const [filterAspect, setFilterAspect] = useState<string>('all');
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
@@ -189,42 +260,224 @@ export const GalleriesTab: React.FC<GalleriesTabProps> = ({
     }
   };
 
-  // Upload & Photo handlers
-  const handleUploadFiles = async (fileList: FileList | File[]) => {
-    const files = Array.from(fileList);
-    if (files.length === 0) return;
+  // Upload & Photo handlers (resilient sequential queue)
+  const updateQueueItem = (id: string, patch: Partial<UploadQueueItem>) => {
+    setUploadQueue((prev) => prev.map((item) => (item.id === id ? { ...item, ...patch } : item)));
+  };
+
+  const processUploadQueue = async () => {
+    if (isProcessingQueueRef.current) return;
+    isProcessingQueueRef.current = true;
+    cancelQueueRef.current = false;
     setUploading(true);
+
+    let addedSinceRefresh = 0;
+
     try {
-      const targetGalleries = uploadTargetGallery ? [uploadTargetGallery] : [];
-      const res = await api.uploadFiles(files, targetGalleries, 'upload');
-      await onRefresh();
-      if (res.addedCount > 0) {
-        const targetName = galleries.find((g) => g.id === uploadTargetGallery)?.name;
+      while (pendingUploadsRef.current.length > 0 && !cancelQueueRef.current) {
+        const nextTask = pendingUploadsRef.current.shift();
+        if (!nextTask) break;
+
+        updateQueueItem(nextTask.id, { status: 'uploading' });
+        const controller = new AbortController();
+        activeAbortRef.current = controller;
+
+        try {
+          const res = await api.uploadFiles(
+            [nextTask.file],
+            nextTask.galleryIds,
+            'upload',
+            controller.signal
+          );
+
+          const isZip = getFileExtension(nextTask.file.name) === '.zip';
+          const converted = res.convertedCount || 0;
+          const trimmed = res.trimmedCount || 0;
+          const skippedDetails =
+            res.skippedDetails && res.skippedDetails.length > 0
+              ? res.skippedDetails
+              : (res.skipped || []).map((label) => ({
+                  filename: label,
+                  reason: 'Unsupported or invalid file',
+                }));
+
+          if (res.addedCount > 0) {
+            batchStatsRef.current.added += res.addedCount;
+            batchStatsRef.current.converted += converted;
+            batchStatsRef.current.trimmed += trimmed;
+            batchStatsRef.current.skipped += skippedDetails.length;
+            addedSinceRefresh += res.addedCount;
+
+            const noteParts: string[] = [];
+            if (isZip) {
+              noteParts.push(`${res.addedCount} added`);
+              if (converted > 0) noteParts.push(`${converted} from HEIC`);
+              if (trimmed > 0) noteParts.push(`${trimmed} trimmed`);
+              if (skippedDetails.length > 0) noteParts.push(`${skippedDetails.length} skipped`);
+            } else if (converted > 0) {
+              noteParts.push('Converted to JPEG');
+            } else if (trimmed > 0) {
+              noteParts.push('Trimmed to 30s');
+            } else {
+              noteParts.push('Added');
+            }
+
+            updateQueueItem(nextTask.id, {
+              status: 'done',
+              addedCount: res.addedCount,
+              convertedCount: converted,
+              trimmedCount: trimmed,
+              note: noteParts.join(' · '),
+              subSkipped: skippedDetails.length > 0 ? skippedDetails : undefined,
+            });
+
+            if (addedSinceRefresh >= 3) {
+              addedSinceRefresh = 0;
+              await onRefresh();
+            }
+          } else {
+            const firstReason =
+              skippedDetails[0]?.reason ||
+              (isZip ? 'No supported media found in ZIP archive' : 'Unsupported or invalid file');
+            batchStatsRef.current.skipped += Math.max(1, skippedDetails.length);
+
+            updateQueueItem(nextTask.id, {
+              status: 'skipped',
+              reason: firstReason,
+              subSkipped: isZip && skippedDetails.length > 0 ? skippedDetails : undefined,
+            });
+          }
+        } catch (err) {
+          const isAbort =
+            cancelQueueRef.current ||
+            (err instanceof DOMException && err.name === 'AbortError') ||
+            (err instanceof Error && err.name === 'AbortError');
+          if (isAbort) {
+            updateQueueItem(nextTask.id, { status: 'skipped', reason: 'Cancelled' });
+            break;
+          }
+          batchStatsRef.current.failed += 1;
+          updateQueueItem(nextTask.id, {
+            status: 'failed',
+            reason: err instanceof Error ? err.message : 'Upload failed',
+          });
+        } finally {
+          activeAbortRef.current = null;
+        }
+      }
+
+      if (cancelQueueRef.current && pendingUploadsRef.current.length > 0) {
+        const cancelledIds = new Set(pendingUploadsRef.current.map((t) => t.id));
+        pendingUploadsRef.current = [];
+        setUploadQueue((prev) =>
+          prev.map((item) =>
+            cancelledIds.has(item.id)
+              ? { ...item, status: 'skipped', reason: 'Cancelled' }
+              : item
+          )
+        );
+      }
+
+      if (addedSinceRefresh > 0) {
+        await onRefresh();
+      }
+
+      const summary = batchStatsRef.current;
+      const problemCount = summary.skipped + summary.failed;
+      if (summary.added > 0) {
+        const targetName = galleries.find((g) => g.id === summary.targetGalleryId)?.name;
         const where = targetName ? ` to "${targetName}"` : '';
         const notes: string[] = [];
-        if (res.trimmedCount && res.trimmedCount > 0) {
-          notes.push(
-            `${res.trimmedCount} video${res.trimmedCount === 1 ? '' : 's'} trimmed to 30s`
-          );
+        if (summary.converted > 0) {
+          notes.push(`${summary.converted} converted from HEIC`);
         }
-        if (res.skipped.length > 0) {
-          notes.push(`${res.skipped.length} skipped`);
+        if (summary.trimmed > 0) {
+          notes.push(`${summary.trimmed} video${summary.trimmed === 1 ? '' : 's'} trimmed to 30s`);
+        }
+        if (problemCount > 0) {
+          notes.push(`${problemCount} skipped`);
         }
         const extra = notes.length > 0 ? ` (${notes.join(', ')})` : '';
-        onToast(`Added ${res.addedCount} item${res.addedCount === 1 ? '' : 's'}${where}${extra}.`);
-      } else {
+        onToast(`Added ${summary.added} item${summary.added === 1 ? '' : 's'}${where}${extra}.`);
+      } else if (problemCount > 0) {
         onToast(
-          res.skipped.length > 0
-            ? `No valid photos or videos added. Skipped: ${res.skipped.slice(0, 2).join(', ')}`
-            : 'No supported image or video files found.',
+          `Skipped ${problemCount} file${problemCount === 1 ? '' : 's'} — see details below the upload bar.`,
           'error'
         );
       }
-    } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Upload failed.', 'error');
     } finally {
+      isProcessingQueueRef.current = false;
+      activeAbortRef.current = null;
       setUploading(false);
     }
+  };
+
+  const handleUploadFiles = (fileList: FileList | File[]) => {
+    const files = Array.from(fileList);
+    if (files.length === 0) return;
+
+    const targetGalleries = uploadTargetGallery ? [uploadTargetGallery] : [];
+    const startingFresh = !isProcessingQueueRef.current;
+    if (startingFresh) {
+      batchStatsRef.current = {
+        added: 0,
+        converted: 0,
+        trimmed: 0,
+        skipped: 0,
+        failed: 0,
+        targetGalleryId: uploadTargetGallery,
+      };
+    }
+
+    const newQueueItems: UploadQueueItem[] = [];
+    const newTasks: Array<{ id: string; file: File; galleryIds: string[] }> = [];
+    let preSkippedCount = 0;
+
+    for (const file of files) {
+      const id = `uq-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      const preError = precheckUploadFile(file);
+      if (preError) {
+        preSkippedCount += 1;
+        batchStatsRef.current.skipped += 1;
+        newQueueItems.push({
+          id,
+          filename: file.name || 'Unnamed file',
+          sizeBytes: file.size,
+          status: 'skipped',
+          reason: preError,
+        });
+      } else {
+        newQueueItems.push({
+          id,
+          filename: file.name || 'Unnamed file',
+          sizeBytes: file.size,
+          status: 'queued',
+        });
+        newTasks.push({ id, file, galleryIds: targetGalleries });
+      }
+    }
+
+    setUploadQueue((prev) => (startingFresh ? newQueueItems : [...prev, ...newQueueItems]));
+
+    if (newTasks.length > 0) {
+      pendingUploadsRef.current.push(...newTasks);
+      void processUploadQueue();
+    } else if (preSkippedCount > 0 && startingFresh) {
+      onToast(
+        `Skipped ${preSkippedCount} unsupported file${preSkippedCount === 1 ? '' : 's'} — see details below the upload bar.`,
+        'error'
+      );
+    }
+  };
+
+  const handleCancelRemainingUploads = () => {
+    cancelQueueRef.current = true;
+    activeAbortRef.current?.abort();
+  };
+
+  const handleDismissUploadQueue = () => {
+    if (isProcessingQueueRef.current) return;
+    setUploadQueue([]);
   };
 
   const toggleSelectPhoto = (id: string) => {
@@ -773,7 +1026,7 @@ export const GalleriesTab: React.FC<GalleriesTabProps> = ({
               </span>
             </div>
             <p className="text-sm text-[#a1a1aa] max-w-xl leading-relaxed">
-              Drop JPEG, PNG, WebP, GIF, AVIF images, MP4/MOV/WebM videos (automatically trimmed to 30s), or ZIP folders.
+              Drop JPEG, PNG, HEIC/HEIF (auto-converted to JPEG), WebP, GIF, AVIF, MP4/MOV/WebM videos (trimmed to 30s), or ZIP archives. Unsupported files are skipped automatically.
             </p>
           </div>
 
@@ -796,11 +1049,11 @@ export const GalleriesTab: React.FC<GalleriesTabProps> = ({
               ref={fileInputRef}
               type="file"
               multiple
-              accept="image/*,video/mp4,video/quicktime,video/webm,.mov,.m4v,.zip"
+              accept="image/*,.heic,.heif,image/heic,image/heif,video/mp4,video/quicktime,video/webm,.mov,.m4v,.zip"
               className="hidden"
               onChange={(e) => {
                 if (e.target.files?.length) {
-                  void handleUploadFiles(e.target.files);
+                  handleUploadFiles(e.target.files);
                   e.target.value = '';
                 }
               }}
@@ -808,19 +1061,28 @@ export const GalleriesTab: React.FC<GalleriesTabProps> = ({
 
             <button
               type="button"
-              disabled={uploading}
               onClick={() => fileInputRef.current?.click()}
-              className="h-10 px-4 rounded-lg bg-[#e5a93b] text-[#0b0b0c] text-sm font-medium inline-flex items-center gap-2 hover:bg-[#f0bc5c] disabled:opacity-60 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              className="h-10 px-4 rounded-lg bg-[#e5a93b] text-[#0b0b0c] text-sm font-medium inline-flex items-center gap-2 hover:bg-[#f0bc5c] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
               {uploading ? (
                 <FileArchive className="w-4 h-4 animate-pulse" />
               ) : (
                 <ImagePlus className="w-4 h-4" />
               )}
-              <span>{uploading ? 'Processing...' : 'Select Files'}</span>
+              <span>{uploading ? 'Add More Files' : 'Select Files'}</span>
             </button>
           </div>
         </div>
+
+        {/* Inline resilient upload queue & skipped/failed file report */}
+        {uploadQueue.length > 0 && (
+          <UploadQueuePanel
+            items={uploadQueue}
+            isActive={uploading}
+            onCancelRemaining={handleCancelRemainingUploads}
+            onDismiss={handleDismissUploadQueue}
+          />
+        )}
 
         {/* Filter & search bar */}
         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 pb-4 border-b border-[#222226]">
