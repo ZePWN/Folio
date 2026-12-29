@@ -14,7 +14,7 @@ RUN npx esbuild server.ts --bundle --platform=node --format=esm --packages=exter
 RUN mkdir -p /app/runner-deps && node -e "\
 const fs = require('fs'); \
 const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8')); \
-const keep = ['adm-zip', 'dotenv', 'exifr', 'express', 'heic-convert', 'image-size', 'multer']; \
+const keep = ['adm-zip', 'bonjour-service', 'dotenv', 'exifr', 'express', 'heic-convert', 'image-size', 'multer']; \
 const out = { \
   name: 'folio-server', \
   private: true, \

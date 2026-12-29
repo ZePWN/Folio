@@ -7,6 +7,7 @@ import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react'
 import type { ManageTabId } from './components/ManagementConsole';
 import { SlideshowCanvas } from './components/SlideshowCanvas';
 import { api, normalizeAppState, resolveAppUrl } from './lib/api';
+import { activateCastKeepAlive } from './lib/castKeepAlive';
 import { DEFAULT_SETTINGS } from './shared/types';
 import type { AppState, DisplaySettings, RemoteCommandType, WeatherData } from './shared/types';
 
@@ -116,6 +117,14 @@ export default function App() {
   useEffect(() => {
     void refreshState();
   }, [refreshState]);
+
+  // Prevent Nest Hub / Chromecast 10-minute idle timeout when Folio is cast via DashCast
+  useEffect(() => {
+    if (!loaded) return;
+    if (!(state.settings.nestKeepAlive ?? true)) return;
+    if (!detectedNestHub) return;
+    activateCastKeepAlive();
+  }, [loaded, detectedNestHub, state.settings.nestKeepAlive]);
 
   // Live SSE sync with automatic reconnection
   useEffect(() => {

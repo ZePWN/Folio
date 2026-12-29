@@ -120,6 +120,7 @@ export interface DisplaySettings {
   // Nest Hub, Kiosk & Low-Memory Cast Mode
   nestModeGlobal: boolean;
   nestAutoDetect: boolean;
+  nestKeepAlive: boolean;
   nestQuality: NestQualityPreset;
   nestMaxPanels: number;
   nestVideosMode: NestVideoMode;
@@ -133,6 +134,53 @@ export interface DisplaySettings {
   kioskDisableBackdropBlur: boolean;
   kioskPauseWhenHidden: boolean;
   kioskAutoRefreshHours: number; // 0 = off, 1..24 hours
+  castBaseUrl: string; // Optional override for Folio's LAN base URL when casting
+}
+
+export type CastDeviceMode = 'folio' | 'dashboard' | 'idle' | 'other' | 'offline' | 'unknown';
+
+export interface CastDevice {
+  id: string;
+  name: string;
+  host: string;
+  port: number;
+  model?: string;
+  dashboardUrl: string;
+  folioUrlOverride: string;
+  autoReturnMinutes: number; // 0 = off, 1..120 minutes
+  isDefault: boolean;
+  createdAt: string;
+}
+
+export interface CastDeviceRuntimeStatus {
+  mode: CastDeviceMode;
+  appName: string | null;
+  statusText: string | null;
+  returnAt: string | null;
+  lastError: string | null;
+  lastCheckedAt: string | null;
+  busy: boolean;
+}
+
+export interface CastDeviceWithStatus extends CastDevice {
+  status: CastDeviceRuntimeStatus;
+  effectiveFolioUrl: string;
+}
+
+export interface DiscoveredCastDevice {
+  id: string;
+  name: string;
+  host: string;
+  port: number;
+  model: string;
+  alreadySaved: boolean;
+}
+
+export interface CastOverviewResponse {
+  devices: CastDeviceWithStatus[];
+  detectedBaseUrl: string;
+  effectiveBaseUrl: string;
+  castBaseUrl: string;
 }
 
 export interface NestCacheStats {
@@ -241,6 +289,7 @@ export const DEFAULT_SETTINGS: DisplaySettings = {
 
   nestModeGlobal: false,
   nestAutoDetect: true,
+  nestKeepAlive: true,
   nestQuality: 'balanced',
   nestMaxPanels: 2,
   nestVideosMode: 'crushed',
@@ -254,6 +303,7 @@ export const DEFAULT_SETTINGS: DisplaySettings = {
   kioskDisableBackdropBlur: true,
   kioskPauseWhenHidden: true,
   kioskAutoRefreshHours: 4,
+  castBaseUrl: '',
 };
 
 function parseMinutes(hhmm: string): number {

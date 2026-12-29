@@ -174,4 +174,94 @@ export const api = {
     jsonRequest<NestPrewarmStatus>('/api/nest-cache/prewarm', {
       method: 'DELETE',
     }),
+
+  getCastOverview: () => jsonRequest<import('../shared/types').CastOverviewResponse>('/api/cast/devices'),
+
+  discoverCastDevices: () =>
+    jsonRequest<{
+      devices: import('../shared/types').DiscoveredCastDevice[];
+      warning?: string;
+    }>('/api/cast/discover', {
+      method: 'POST',
+    }),
+
+  refreshCastStatuses: () =>
+    jsonRequest<import('../shared/types').CastOverviewResponse>('/api/cast/status', {
+      method: 'POST',
+    }),
+
+  addCastDevice: (payload: {
+    name: string;
+    host: string;
+    port?: number;
+    model?: string;
+    dashboardUrl?: string;
+    folioUrlOverride?: string;
+    autoReturnMinutes?: number;
+    isDefault?: boolean;
+  }) =>
+    jsonRequest<{
+      device: import('../shared/types').CastDeviceWithStatus;
+      overview: import('../shared/types').CastOverviewResponse;
+    }>('/api/cast/devices', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  updateCastDevice: (
+    id: string,
+    patch: Partial<{
+      name: string;
+      host: string;
+      port: number;
+      model: string;
+      dashboardUrl: string;
+      folioUrlOverride: string;
+      autoReturnMinutes: number;
+      isDefault: boolean;
+    }>
+  ) =>
+    jsonRequest<{
+      device: import('../shared/types').CastDeviceWithStatus;
+      overview: import('../shared/types').CastOverviewResponse;
+    }>(`/api/cast/devices/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    }),
+
+  deleteCastDevice: (id: string) =>
+    jsonRequest<{ ok: boolean; overview: import('../shared/types').CastOverviewResponse }>(
+      `/api/cast/devices/${encodeURIComponent(id)}`,
+      {
+        method: 'DELETE',
+      }
+    ),
+
+  castFolioToDevice: (id: string) =>
+    jsonRequest<{
+      ok: boolean;
+      device: import('../shared/types').CastDeviceWithStatus;
+      overview: import('../shared/types').CastOverviewResponse;
+    }>(`/api/cast/devices/${encodeURIComponent(id)}/folio`, {
+      method: 'POST',
+    }),
+
+  castDashboardToDevice: (id: string, returnMinutes?: number) =>
+    jsonRequest<{
+      ok: boolean;
+      device: import('../shared/types').CastDeviceWithStatus;
+      overview: import('../shared/types').CastOverviewResponse;
+    }>(`/api/cast/devices/${encodeURIComponent(id)}/dashboard`, {
+      method: 'POST',
+      body: JSON.stringify(returnMinutes !== undefined ? { returnMinutes } : {}),
+    }),
+
+  stopCastOnDevice: (id: string) =>
+    jsonRequest<{
+      ok: boolean;
+      device: import('../shared/types').CastDeviceWithStatus;
+      overview: import('../shared/types').CastOverviewResponse;
+    }>(`/api/cast/devices/${encodeURIComponent(id)}/stop`, {
+      method: 'POST',
+    }),
 };

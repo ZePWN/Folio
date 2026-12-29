@@ -15,6 +15,8 @@ import { DEFAULT_SETTINGS } from './src/shared/types.ts';
 import type {
   AppState,
   AspectRatioMode,
+  CastDevice,
+  CastOverviewResponse,
   DisplaySettings,
   Gallery,
   MetadataField,
@@ -37,6 +39,17 @@ import type {
   VideoPlaybackMode,
   WeatherData,
 } from './src/shared/types.ts';
+import {
+  CastManager,
+  MAX_SAVED_CAST_DEVICES,
+  detectLanBaseUrl,
+  discoverCastDevices,
+  sanitizeCastBaseUrl,
+  validateCastAutoReturnMinutes,
+  validateCastHost,
+  validateCastPort,
+  validateHttpUrl,
+} from './src/server/castManager.ts';
 
 dotenv.config();
 
@@ -107,6 +120,7 @@ interface StoredState {
   galleries: Gallery[];
   schedules: ScheduleRule[];
   settings: DisplaySettings;
+  castDevices: CastDevice[];
   version: number;
 }
 
@@ -301,8 +315,41 @@ function buildSeedState(): StoredState {
     galleries,
     schedules,
     settings: { ...DEFAULT_SETTINGS },
+    castDevices: [],
     version: 1,
   };
+}
+
+function sanitizeStoredCastDevices(raw: unknown): CastDevice[] {
+  if (!Array.isArray(raw)) return [];
+  const out: CastDevice[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as Partial<CastDevice>;
+    const hostCheck = validateCastHost(rec.host);
+    if (!hostCheck.ok) continue;
+    const id = typeof rec.id === 'string' && rec.id.trim() ? rec.id.trim().slice(0, 80) : `cast-${crypto.randomUUID().slice(0, 8)}`;
+    const name = typeof rec.name === 'string' && rec.name.trim() ? rec.name.trim().slice(0, 80) : hostCheck.value;
+    const dashCheck = validateHttpUrl(rec.dashboardUrl, { allowEmpty: true });
+    const folioCheck = validateHttpUrl(rec.folioUrlOverride, { allowEmpty: true });
+    out.push({
+      id,
+      name,
+      host: hostCheck.value,
+      port: validateCastPort(rec.port, 8009),
+      model: typeof rec.model === 'string' && rec.model.trim() ? rec.model.trim().slice(0, 80) : undefined,
+      dashboardUrl: dashCheck.ok ? dashCheck.value : '',
+      folioUrlOverride: folioCheck.ok ? folioCheck.value : '',
+      autoReturnMinutes: validateCastAutoReturnMinutes(rec.autoReturnMinutes, 5),
+      isDefault: Boolean(rec.isDefault),
+      createdAt: typeof rec.createdAt === 'string' ? rec.createdAt : new Date().toISOString(),
+    });
+    if (out.length >= MAX_SAVED_CAST_DEVICES) break;
+  }
+  if (out.length > 0 && !out.some((d) => d.isDefault)) {
+    out[0].isDefault = true;
+  }
+  return out;
 }
 
 function loadState(): StoredState {
@@ -320,6 +367,7 @@ function loadState(): StoredState {
       galleries: Array.isArray(parsed.galleries) ? parsed.galleries : [],
       schedules: Array.isArray(parsed.schedules) ? parsed.schedules : [],
       settings: { ...DEFAULT_SETTINGS, ...(parsed.settings || {}) },
+      castDevices: sanitizeStoredCastDevices(parsed.castDevices),
       version: typeof parsed.version === 'number' ? parsed.version : 1,
     };
 
@@ -378,10 +426,38 @@ function countConnectedDisplays(): number {
 
 function publicState(): AppState {
   return {
-    ...state,
+    photos: state.photos,
+    galleries: state.galleries,
+    schedules: state.schedules,
+    settings: state.settings,
+    version: state.version,
     connectedDisplays: countConnectedDisplays(),
   };
 }
+
+function getEffectiveCastBaseUrl(): string {
+  const custom = sanitizeCastBaseUrl(state.settings.castBaseUrl);
+  return custom || detectLanBaseUrl(PORT);
+}
+
+function getCastOverview(): CastOverviewResponse {
+  const detectedBaseUrl = detectLanBaseUrl(PORT);
+  const castBaseUrl = sanitizeCastBaseUrl(state.settings.castBaseUrl);
+  return {
+    devices: castManager.listDevicesWithStatus(),
+    detectedBaseUrl,
+    effectiveBaseUrl: castBaseUrl || detectedBaseUrl,
+    castBaseUrl,
+  };
+}
+
+const castManager = new CastManager({
+  getDevices: () => state.castDevices,
+  getEffectiveBaseUrl: getEffectiveCastBaseUrl,
+  onChange: () => {
+    broadcast('cast:updated', getCastOverview());
+  },
+});
 
 function broadcast(event: string, payload: unknown): void {
   const data = `event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`;
@@ -1762,6 +1838,7 @@ function sanitizeSettingsPatch(patch: Record<string, unknown>, current: DisplayS
   const nestVideoModes = new Set<NestVideoMode>(['crushed', 'poster_only']);
   if (typeof patch.nestModeGlobal === 'boolean') next.nestModeGlobal = patch.nestModeGlobal;
   if (typeof patch.nestAutoDetect === 'boolean') next.nestAutoDetect = patch.nestAutoDetect;
+  if (typeof patch.nestKeepAlive === 'boolean') next.nestKeepAlive = patch.nestKeepAlive;
   if (typeof patch.nestQuality === 'string' && nestQualities.has(patch.nestQuality as NestQualityPreset)) {
     next.nestQuality = patch.nestQuality as NestQualityPreset;
   }
@@ -1805,6 +1882,10 @@ function sanitizeSettingsPatch(patch: Record<string, unknown>, current: DisplayS
     if (Number.isFinite(rawHours)) {
       next.kioskAutoRefreshHours = rawHours <= 0 ? 0 : Math.round(Math.max(1, Math.min(24, rawHours)));
     }
+  }
+  if (typeof patch.castBaseUrl === 'string') {
+    const trimmed = patch.castBaseUrl.trim();
+    next.castBaseUrl = trimmed === '' ? '' : sanitizeCastBaseUrl(trimmed) || current.castBaseUrl;
   }
 
   return next;
@@ -2006,6 +2087,7 @@ async function startServer(): Promise<void> {
   app.patch('/api/settings', (req: Request, res: Response) => {
     const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
     const prevCacheMaxMb = state.settings.nestCacheMaxMb ?? 500;
+    const prevCastBaseUrl = state.settings.castBaseUrl ?? '';
     state.settings = sanitizeSettingsPatch(body, state.settings);
     if ((state.settings.nestCacheMaxMb ?? 500) !== prevCacheMaxMb) {
       enforceNestCacheLimit();
@@ -2014,6 +2096,9 @@ async function startServer(): Promise<void> {
       settings: state.settings,
       version: state.version,
     });
+    if ((state.settings.castBaseUrl ?? '') !== prevCastBaseUrl) {
+      broadcast('cast:updated', getCastOverview());
+    }
     res.json({ settings: state.settings, version: state.version });
   });
 
@@ -2509,6 +2594,314 @@ async function startServer(): Promise<void> {
       res.json(payload);
     } catch {
       res.status(502).json({ error: 'Unable to fetch weather forecast' });
+    }
+  });
+
+  // Direct Cast & Home Assistant Dashboard Switcher routes
+  app.get('/api/cast/devices', (_req: Request, res: Response) => {
+    res.json(getCastOverview());
+  });
+
+  app.post('/api/cast/discover', async (_req: Request, res: Response) => {
+    const result = await discoverCastDevices(state.castDevices);
+    res.json(result);
+  });
+
+  app.post('/api/cast/status', async (_req: Request, res: Response) => {
+    await castManager.refreshAllStatuses();
+    res.json(getCastOverview());
+  });
+
+  app.post('/api/cast/devices', (req: Request, res: Response) => {
+    if (state.castDevices.length >= MAX_SAVED_CAST_DEVICES) {
+      res.status(400).json({ error: `Maximum of ${MAX_SAVED_CAST_DEVICES} saved Cast displays reached.` });
+      return;
+    }
+
+    const hostCheck = validateCastHost(req.body?.host);
+    if (!hostCheck.ok) {
+      res.status(400).json({ error: hostCheck.error });
+      return;
+    }
+
+    const dashCheck = validateHttpUrl(req.body?.dashboardUrl ?? '', {
+      allowEmpty: true,
+      label: 'Home Assistant Dashboard URL',
+    });
+    if (!dashCheck.ok) {
+      res.status(400).json({ error: dashCheck.error });
+      return;
+    }
+
+    const folioCheck = validateHttpUrl(req.body?.folioUrlOverride ?? '', {
+      allowEmpty: true,
+      label: 'Custom Folio URL',
+    });
+    if (!folioCheck.ok) {
+      res.status(400).json({ error: folioCheck.error });
+      return;
+    }
+
+    const port = validateCastPort(req.body?.port, 8009);
+    const duplicate = state.castDevices.find(
+      (d) => d.host.toLowerCase() === hostCheck.value && d.port === port
+    );
+    if (duplicate) {
+      res.status(409).json({ error: `A display with ${hostCheck.value}:${port} is already saved ("${duplicate.name}").` });
+      return;
+    }
+
+    const rawName = typeof req.body?.name === 'string' ? req.body.name.trim().slice(0, 80) : '';
+    const name = rawName || hostCheck.value;
+    const model =
+      typeof req.body?.model === 'string' && req.body.model.trim()
+        ? req.body.model.trim().slice(0, 80)
+        : undefined;
+    const autoReturnMinutes = validateCastAutoReturnMinutes(req.body?.autoReturnMinutes, 5);
+    const makeDefault = Boolean(req.body?.isDefault) || state.castDevices.length === 0;
+
+    if (makeDefault) {
+      for (const existing of state.castDevices) {
+        existing.isDefault = false;
+      }
+    }
+
+    const device: CastDevice = {
+      id: `cast-${crypto.randomUUID().slice(0, 8)}`,
+      name,
+      host: hostCheck.value,
+      port,
+      model,
+      dashboardUrl: dashCheck.value,
+      folioUrlOverride: folioCheck.value,
+      autoReturnMinutes,
+      isDefault: makeDefault,
+      createdAt: new Date().toISOString(),
+    };
+
+    state.castDevices.push(device);
+    saveStateAtomic(state);
+    const overview = getCastOverview();
+    broadcast('cast:updated', overview);
+    res.status(201).json({
+      device: castManager.getDeviceWithStatus(device),
+      overview,
+    });
+  });
+
+  app.patch('/api/cast/devices/:id', (req: Request, res: Response) => {
+    const id = String(req.params.id);
+    const target = state.castDevices.find((d) => d.id === id);
+    if (!target) {
+      res.status(404).json({ error: 'Cast display not found.' });
+      return;
+    }
+
+    if (req.body?.host !== undefined) {
+      const hostCheck = validateCastHost(req.body.host);
+      if (!hostCheck.ok) {
+        res.status(400).json({ error: hostCheck.error });
+        return;
+      }
+      const nextPort = req.body?.port !== undefined ? validateCastPort(req.body.port, target.port) : target.port;
+      const conflict = state.castDevices.find(
+        (d) => d.id !== id && d.host.toLowerCase() === hostCheck.value && d.port === nextPort
+      );
+      if (conflict) {
+        res.status(409).json({ error: `Another display ("${conflict.name}") already uses ${hostCheck.value}:${nextPort}.` });
+        return;
+      }
+      target.host = hostCheck.value;
+      target.port = nextPort;
+    } else if (req.body?.port !== undefined) {
+      target.port = validateCastPort(req.body.port, target.port);
+    }
+
+    if (typeof req.body?.name === 'string' && req.body.name.trim()) {
+      target.name = req.body.name.trim().slice(0, 80);
+    }
+    if (req.body?.model !== undefined) {
+      target.model =
+        typeof req.body.model === 'string' && req.body.model.trim()
+          ? req.body.model.trim().slice(0, 80)
+          : undefined;
+    }
+    if (req.body?.dashboardUrl !== undefined) {
+      const dashCheck = validateHttpUrl(req.body.dashboardUrl, {
+        allowEmpty: true,
+        label: 'Home Assistant Dashboard URL',
+      });
+      if (!dashCheck.ok) {
+        res.status(400).json({ error: dashCheck.error });
+        return;
+      }
+      target.dashboardUrl = dashCheck.value;
+    }
+    if (req.body?.folioUrlOverride !== undefined) {
+      const folioCheck = validateHttpUrl(req.body.folioUrlOverride, {
+        allowEmpty: true,
+        label: 'Custom Folio URL',
+      });
+      if (!folioCheck.ok) {
+        res.status(400).json({ error: folioCheck.error });
+        return;
+      }
+      target.folioUrlOverride = folioCheck.value;
+    }
+    if (req.body?.autoReturnMinutes !== undefined) {
+      target.autoReturnMinutes = validateCastAutoReturnMinutes(req.body.autoReturnMinutes, target.autoReturnMinutes);
+    }
+    if (req.body?.isDefault === true) {
+      for (const d of state.castDevices) {
+        d.isDefault = d.id === id;
+      }
+    }
+
+    saveStateAtomic(state);
+    const overview = getCastOverview();
+    broadcast('cast:updated', overview);
+    res.json({
+      device: castManager.getDeviceWithStatus(target),
+      overview,
+    });
+  });
+
+  app.delete('/api/cast/devices/:id', (req: Request, res: Response) => {
+    const id = String(req.params.id);
+    const target = state.castDevices.find((d) => d.id === id);
+    if (!target) {
+      res.status(404).json({ error: 'Cast display not found.' });
+      return;
+    }
+    castManager.removeDeviceRuntime(id);
+    state.castDevices = state.castDevices.filter((d) => d.id !== id);
+    if (state.castDevices.length > 0 && !state.castDevices.some((d) => d.isDefault)) {
+      state.castDevices[0].isDefault = true;
+    }
+    saveStateAtomic(state);
+    const overview = getCastOverview();
+    broadcast('cast:updated', overview);
+    res.json({ ok: true, overview });
+  });
+
+  app.post('/api/cast/devices/:id/folio', async (req: Request, res: Response) => {
+    const id = String(req.params.id);
+    if (!state.castDevices.some((d) => d.id === id)) {
+      res.status(404).json({ error: 'Cast display not found.' });
+      return;
+    }
+    try {
+      const device = await castManager.castFolio(id);
+      res.json({ ok: true, device, overview: getCastOverview() });
+    } catch (err) {
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'Failed to cast Folio.',
+        overview: getCastOverview(),
+      });
+    }
+  });
+
+  app.post('/api/cast/devices/:id/dashboard', async (req: Request, res: Response) => {
+    const id = String(req.params.id);
+    if (!state.castDevices.some((d) => d.id === id)) {
+      res.status(404).json({ error: 'Cast display not found.' });
+      return;
+    }
+    try {
+      const returnMinutesOverride =
+        req.body?.returnMinutes !== undefined ? Number(req.body.returnMinutes) : undefined;
+      const urlOverride = typeof req.body?.url === 'string' ? req.body.url : undefined;
+      const device = await castManager.castDashboard(id, {
+        returnMinutesOverride: Number.isFinite(returnMinutesOverride) ? returnMinutesOverride : undefined,
+        urlOverride,
+      });
+      res.json({ ok: true, device, overview: getCastOverview() });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to cast dashboard.';
+      const status = msg.includes('Dashboard URL') || msg.includes('http://') ? 400 : 502;
+      res.status(status).json({ error: msg, overview: getCastOverview() });
+    }
+  });
+
+  app.post('/api/cast/devices/:id/stop', async (req: Request, res: Response) => {
+    const id = String(req.params.id);
+    if (!state.castDevices.some((d) => d.id === id)) {
+      res.status(404).json({ error: 'Cast display not found.' });
+      return;
+    }
+    try {
+      const device = await castManager.stopDevice(id);
+      res.json({ ok: true, device, overview: getCastOverview() });
+    } catch (err) {
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'Failed to stop casting.',
+        overview: getCastOverview(),
+      });
+    }
+  });
+
+  // Convenience default-device webhook endpoints for Home Assistant rest_command automations
+  app.post('/api/cast/folio', async (req: Request, res: Response) => {
+    const deviceId =
+      typeof req.body?.deviceId === 'string'
+        ? req.body.deviceId
+        : typeof req.query.deviceId === 'string'
+        ? req.query.deviceId
+        : null;
+    try {
+      const device = await castManager.castFolio(deviceId);
+      res.json({ ok: true, device, overview: getCastOverview() });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to cast Folio.';
+      res.status(msg.includes('No saved Cast') ? 404 : 502).json({ error: msg, overview: getCastOverview() });
+    }
+  });
+
+  app.post('/api/cast/dashboard', async (req: Request, res: Response) => {
+    const deviceId =
+      typeof req.body?.deviceId === 'string'
+        ? req.body.deviceId
+        : typeof req.query.deviceId === 'string'
+        ? req.query.deviceId
+        : null;
+    try {
+      const rawReturn = req.body?.returnMinutes ?? req.query.returnMinutes;
+      const parsedReturn = rawReturn !== undefined ? Number(rawReturn) : undefined;
+      const urlOverride =
+        typeof req.body?.url === 'string'
+          ? req.body.url
+          : typeof req.query.url === 'string'
+          ? req.query.url
+          : undefined;
+      const device = await castManager.castDashboard(deviceId, {
+        returnMinutesOverride: Number.isFinite(parsedReturn) ? parsedReturn : undefined,
+        urlOverride,
+      });
+      res.json({ ok: true, device, overview: getCastOverview() });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to cast dashboard.';
+      const status = msg.includes('No saved Cast')
+        ? 404
+        : msg.includes('Dashboard URL') || msg.includes('http://')
+        ? 400
+        : 502;
+      res.status(status).json({ error: msg, overview: getCastOverview() });
+    }
+  });
+
+  app.post('/api/cast/stop', async (req: Request, res: Response) => {
+    const deviceId =
+      typeof req.body?.deviceId === 'string'
+        ? req.body.deviceId
+        : typeof req.query.deviceId === 'string'
+        ? req.query.deviceId
+        : null;
+    try {
+      const device = await castManager.stopDevice(deviceId);
+      res.json({ ok: true, device, overview: getCastOverview() });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to stop casting.';
+      res.status(msg.includes('No saved Cast') ? 404 : 502).json({ error: msg, overview: getCastOverview() });
     }
   });
 

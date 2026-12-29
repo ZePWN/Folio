@@ -14,6 +14,11 @@ Folio arranges your photographs and short video clips into balanced, magazine-st
   - Geometric clock & date (12h / 24h) in any corner
   - Local weather via Open-Meteo (city search or lat/lon, °C / °F, no API key required)
   - Per-image Photo Metadata & EXIF captions with 6 image positions, 4 typography styles (including *Hairline Thin*), and horizontal (`·`) or stacked layouts
+- **Direct Cast & Dashboard Switcher** — Built-in native Google Cast v2 controller (no CATT or Home Assistant Cast required) right inside **Overlays → Kiosk & Nest**:
+  - Automatic local-network discovery (`mDNS`) for Nest Hubs and Chromecasts plus manual IP fallback across multiple saved displays
+  - Built-in Google Cast Receiver keep-alive (`disableIdleTimeout: true`) so Nest Hubs display Folio indefinitely without dropping after 10 minutes or flickering
+  - Per-device **Cast Folio**, **Cast Dashboard**, and **Stop** controls with a configurable auto-return screensaver timer that switches dashboards back to Folio automatically
+  - Ready-to-copy Home Assistant `rest_command` webhooks (`/api/cast/folio`, `/api/cast/dashboard`, `/api/cast/stop`, and per-device endpoints)
 - **Nest Hub & Kiosk Mode** — Dedicated **Overlays → Kiosk & Nest** settings built for low-memory Cast receivers like Google Nest Hub 2:
   - Server-side media crushing (`Ultra-Light`, `Balanced`, `Crisp`) with optional video audio stripping (`-an`) or poster-frame-only mode
   - Automatic Nest Hub / Chromecast (`CrKey`) detection and ready-to-paste Home Assistant Webpage Card YAML
@@ -38,7 +43,7 @@ This repository is structured as a Home Assistant Add-on repository (`repository
 2. On GitHub, open **Packages → folio → Package settings** and make sure visibility is set to **Public** so Home Assistant can pull the image without credentials.
 3. In Home Assistant, go to **Settings → Apps** (or **Add-ons**) → **Install app** (Add-on Store) → menu (`⋮`) → **Repositories**.
 4. Add `https://github.com/ZePWN/Folio`, then install and start **Folio Gallery**.
-5. Click **Open Web UI** (or enable **Show in sidebar**) for Ingress management, point wall displays to `http://<home-assistant-ip>:3000/?kiosk=1`, or point Google Nest Hub dashboards to `http://<home-assistant-ip>:3000/?mode=nest&kiosk=1`.
+5. Click **Open Web UI** (or enable **Show in sidebar**) for Ingress management. Host networking (`host_network: true`) is enabled so Folio can auto-discover Google Nest Hubs and Chromecasts on your LAN under **Manage → Overlays → Kiosk & Nest**, or you can point wall displays directly to `http://<home-assistant-ip>:3000/?kiosk=1`.
 
 ### Docker Compose
 
@@ -134,7 +139,7 @@ Folio works completely standalone using local file and `.zip` uploads. To enable
 ## Tech Stack
 
 - **Frontend**: React 19, TypeScript, Tailwind CSS v4, Vite, Lucide Icons
-- **Backend**: Express, Server-Sent Events (SSE), Multer, `ffmpeg` / `ffprobe`, `libheif-tools` / `heic-convert`, `adm-zip`, `image-size`, `exifr`
+- **Backend**: Express, Server-Sent Events (SSE), native Castv2 TLS client, `bonjour-service`, Multer, `ffmpeg` / `ffprobe`, `libheif-tools` / `heic-convert`, `adm-zip`, `image-size`, `exifr`
 - **Weather**: Open-Meteo Geocoding & Forecast APIs (server-cached, no API key required)
 - **Containerization**: Multi-stage Node 22 Alpine Docker image (`amd64`, `arm64`, `armv7`)
 

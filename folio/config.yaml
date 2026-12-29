@@ -11,11 +11,8 @@ arch:
 init: false
 startup: application
 boot: auto
-ports:
-  3000/tcp: 3000
-ports_description:
-  3000/tcp: "Direct access for wall displays, casting, and remote management"
-webui: "http://[HOST]:[PORT:3000]"
+host_network: true
+webui: "http://[HOST]:3000"
 ingress: true
 ingress_port: 3000
 panel_icon: "mdi:image-multiple-outline"

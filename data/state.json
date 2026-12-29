@@ -220,6 +220,7 @@
     "pixelShiftIntervalSec": 120,
     "nestModeGlobal": false,
     "nestAutoDetect": true,
+    "nestKeepAlive": true,
     "nestQuality": "balanced",
     "nestMaxPanels": 2,
     "nestVideosMode": "crushed",
@@ -232,7 +233,9 @@
     "kioskDisableSwipes": true,
     "kioskDisableBackdropBlur": true,
     "kioskPauseWhenHidden": true,
-    "kioskAutoRefreshHours": 4
+    "kioskAutoRefreshHours": 4,
+    "castBaseUrl": ""
   },
+  "castDevices": [],
   "version": 26
 }

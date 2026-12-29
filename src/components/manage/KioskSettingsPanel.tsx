@@ -12,6 +12,7 @@ import {
   Square,
   Trash2,
   VolumeX,
+  Zap,
 } from 'lucide-react';
 import { api } from '../../lib/api';
 import { formatBytes } from '../../shared/types';
@@ -21,6 +22,7 @@ import type {
   NestQualityPreset,
   NestVideoMode,
 } from '../../shared/types';
+import { CastSwitcherSection } from './CastSwitcherSection';
 
 interface KioskSettingsPanelProps {
   settings: DisplaySettings;
@@ -229,8 +231,15 @@ export const KioskSettingsPanel: React.FC<KioskSettingsPanelProps> = ({
 
   return (
     <div className="space-y-12">
+      {/* Direct Cast & Home Assistant Dashboard Switcher */}
+      <CastSwitcherSection
+        settings={settings}
+        onUpdateSettings={onUpdateSettings}
+        onToast={onToast}
+      />
+
       {/* Nest Hub & Low-Memory Cast Mode */}
-      <section className="space-y-6">
+      <section className="space-y-6 pt-8 border-t border-[#222226]">
         <div className="flex flex-wrap items-start justify-between gap-4">
           <div className="max-w-2xl">
             <div className="flex items-center gap-2">
@@ -439,6 +448,14 @@ export const KioskSettingsPanel: React.FC<KioskSettingsPanelProps> = ({
               title="Auto-detect Nest Hub (CrKey)"
               description="Automatically activates Nest Mode on Google Nest Hub and Chromecast receivers even without ?mode=nest in the URL (override with ?nest=0)."
               icon={<Cast className="w-4 h-4 text-[#e5a93b] shrink-0" />}
+            />
+
+            <ToggleRow
+              checked={settings.nestKeepAlive ?? true}
+              onChange={(val) => void onUpdateSettings({ nestKeepAlive: val })}
+              title="Prevent 10-minute Cast timeout"
+              description="Initializes Google's Cast Receiver keep-alive (disableIdleTimeout) when Folio runs on a Nest Hub so the gallery stays on screen indefinitely without recasting."
+              icon={<Zap className="w-4 h-4 text-[#e5a93b] shrink-0" />}
             />
 
             <ToggleRow
