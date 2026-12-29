@@ -192,6 +192,11 @@ export class CastV2Connection {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
+        try {
+          socket.setNoDelay(true);
+        } catch {
+          // ignore
+        }
         const conn = new CastV2Connection(socket);
         conn.sendJson('sender-0', 'receiver-0', NS_CONNECTION, { type: 'CONNECT' });
         resolve(conn);
@@ -268,13 +273,12 @@ export class CastV2Connection {
     }
   }
 
-  sendJson(
+  private buildFrame(
     sourceId: string,
     destinationId: string,
     namespace: string,
     payload: Record<string, unknown>
-  ): void {
-    if (this.closed) return;
+  ): Buffer {
     const body = encodeCastMessage({
       protocolVersion: 0,
       sourceId,
@@ -285,7 +289,44 @@ export class CastV2Connection {
     });
     const header = Buffer.allocUnsafe(4);
     header.writeUInt32BE(body.length, 0);
-    this.socket.write(Buffer.concat([header, body]));
+    return Buffer.concat([header, body]);
+  }
+
+  sendJson(
+    sourceId: string,
+    destinationId: string,
+    namespace: string,
+    payload: Record<string, unknown>
+  ): void {
+    if (this.closed || this.socket.destroyed) return;
+    const frame = this.buildFrame(sourceId, destinationId, namespace, payload);
+    try {
+      this.socket.write(frame);
+    } catch {
+      // ignore write error on closing socket
+    }
+  }
+
+  sendJsonFlushed(
+    sourceId: string,
+    destinationId: string,
+    namespace: string,
+    payload: Record<string, unknown>
+  ): Promise<void> {
+    if (this.closed || this.socket.destroyed) {
+      return Promise.reject(new Error('Cast connection is closed.'));
+    }
+    const frame = this.buildFrame(sourceId, destinationId, namespace, payload);
+    return new Promise((resolve, reject) => {
+      try {
+        this.socket.write(frame, (err) => {
+          if (err) reject(err);
+          else resolve();
+        });
+      } catch (err) {
+        reject(err instanceof Error ? err : new Error('Failed to write Cast frame.'));
+      }
+    });
   }
 
   private requestReceiver(
@@ -330,10 +371,10 @@ export class CastV2Connection {
     return session;
   }
 
-  sendDashCastUrl(transportId: string, url: string): void {
+  async sendDashCastUrl(transportId: string, url: string): Promise<void> {
     const senderId = `client-folio-${Math.floor(Math.random() * 1_000_000)}`;
-    this.sendJson(senderId, transportId, NS_CONNECTION, { type: 'CONNECT' });
-    this.sendJson(senderId, transportId, NS_DASHCAST, {
+    await this.sendJsonFlushed(senderId, transportId, NS_CONNECTION, { type: 'CONNECT' });
+    await this.sendJsonFlushed(senderId, transportId, NS_DASHCAST, {
       url,
       force: true,
       reload: false,
@@ -343,9 +384,20 @@ export class CastV2Connection {
 
   close(): void {
     if (this.closed) return;
+    try {
+      if (!this.socket.destroyed && this.socket.writable) {
+        const closeFrame = this.buildFrame('sender-0', 'receiver-0', NS_CONNECTION, {
+          type: 'CLOSE',
+        });
+        this.socket.write(closeFrame);
+      }
+    } catch {
+      // ignore close frame error
+    }
     this.closed = true;
     this.failAllPending(new Error('Cast connection closed.'));
     try {
+      this.socket.end();
       this.socket.destroy();
     } catch {
       // ignore

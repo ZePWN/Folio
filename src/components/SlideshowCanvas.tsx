@@ -21,7 +21,13 @@ import {
   splitSlotToIntroducePanel,
 } from '../lib/layoutEngine';
 import type { AspectMatchOptions, SpreadSlot } from '../lib/layoutEngine';
-import { isNightDimActive, isVideoItem, resolvePlayablePhotos } from '../shared/types';
+import {
+  focalPointToObjectPosition,
+  isNightDimActive,
+  isVideoItem,
+  resolveActiveScheduleRule,
+  resolvePlayablePhotos,
+} from '../shared/types';
 import type {
   AppState,
   Gallery,
@@ -177,6 +183,7 @@ const VideoSlideLayer: React.FC<{
         }
       }}
       className="w-full h-full object-cover select-none"
+      style={{ objectPosition: focalPointToObjectPosition(photo.focalPoint) }}
     />
   );
 };
@@ -240,21 +247,100 @@ const MosaicPanel: React.FC<{
   ]);
   const [failedIds, setFailedIds] = useState<Set<string>>(() => new Set());
   const activeKeyRef = useRef(`${slot.photo.id}-${slot.revision}`);
+  const pendingRevealRef = useRef<{
+    key: string;
+    direction: 'left' | 'right' | 'up' | 'down';
+    markOthersExiting: boolean;
+    scheduleCleanup: boolean;
+  } | null>(null);
+  const revealTimersRef = useRef<{
+    outerRaf: number;
+    innerRaf: number;
+    fallback: number | null;
+    cleanup: number | null;
+  }>({ outerRaf: 0, innerRaf: 0, fallback: null, cleanup: null });
 
-  // Smoothly animate newly introduced split panels on mount
+  const clearRevealTimers = useCallback(() => {
+    const t = revealTimersRef.current;
+    if (t.outerRaf) cancelAnimationFrame(t.outerRaf);
+    if (t.innerRaf) cancelAnimationFrame(t.innerRaf);
+    if (t.fallback !== null) window.clearTimeout(t.fallback);
+    if (t.cleanup !== null) window.clearTimeout(t.cleanup);
+    t.outerRaf = 0;
+    t.innerRaf = 0;
+    t.fallback = null;
+    t.cleanup = null;
+  }, []);
+
+  const triggerReveal = useCallback(
+    (targetKey: string) => {
+      const pending = pendingRevealRef.current;
+      if (!pending || pending.key !== targetKey) return;
+      pendingRevealRef.current = null;
+
+      const t = revealTimersRef.current;
+      if (t.fallback !== null) {
+        window.clearTimeout(t.fallback);
+        t.fallback = null;
+      }
+
+      t.outerRaf = requestAnimationFrame(() => {
+        t.innerRaf = requestAnimationFrame(() => {
+          setLayers((prev) =>
+            prev.map((layer) => {
+              if (layer.key === targetKey) {
+                return { ...layer, entering: false };
+              }
+              if (pending.markOthersExiting) {
+                return {
+                  ...layer,
+                  entering: false,
+                  exiting: true,
+                  direction: pending.direction,
+                };
+              }
+              return layer;
+            })
+          );
+          if (pending.scheduleCleanup) {
+            t.cleanup = window.setTimeout(() => {
+              setLayers((prev) =>
+                prev.filter((layer) => !layer.exiting || layer.key === targetKey)
+              );
+            }, transitionDurationMs + (nestMode ? 50 : 140));
+          }
+        });
+      });
+    },
+    [transitionDurationMs, nestMode]
+  );
+
+  // Clean up any pending animation frames / timers on unmount
+  useEffect(() => clearRevealTimers, [clearRevealTimers]);
+
+  // Smoothly animate newly introduced split panels on mount (wait briefly for image decode)
   useEffect(() => {
     if (!slot.enterOnMount) return;
-    let innerRaf = 0;
-    const outerRaf = requestAnimationFrame(() => {
-      innerRaf = requestAnimationFrame(() => {
-        setLayers((prev) =>
-          prev.map((layer) => (layer.entering ? { ...layer, entering: false } : layer))
-        );
-      });
-    });
+    const mountKey = `${slot.photo.id}-${slot.revision}`;
+    pendingRevealRef.current = {
+      key: mountKey,
+      direction: slot.direction,
+      markOthersExiting: false,
+      scheduleCleanup: false,
+    };
+    if (isVideoItem(slot.photo)) {
+      triggerReveal(mountKey);
+    } else {
+      revealTimersRef.current.fallback = window.setTimeout(
+        () => triggerReveal(mountKey),
+        nestMode ? 550 : 400
+      );
+    }
     return () => {
-      cancelAnimationFrame(outerRaf);
-      cancelAnimationFrame(innerRaf);
+      if (pendingRevealRef.current?.key === mountKey) {
+        pendingRevealRef.current = null;
+      }
+      clearRevealTimers();
     };
     // Run strictly on initial mount of this panel
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -262,18 +348,33 @@ const MosaicPanel: React.FC<{
 
   useEffect(() => {
     const incomingKey = `${slot.photo.id}-${slot.revision}`;
-    if (incomingKey === activeKeyRef.current) return;
+    if (incomingKey === activeKeyRef.current) {
+      // Keep active layer metadata (e.g. focalPoint, title) live-synced without triggering a transition
+      setLayers((prev) =>
+        prev.map((layer) =>
+          layer.key === incomingKey && layer.photo !== slot.photo
+            ? { ...layer, photo: slot.photo }
+            : layer
+        )
+      );
+      return;
+    }
     activeKeyRef.current = incomingKey;
+    clearRevealTimers();
 
     if (simpleTransitions) {
       // Low-RAM fade-through-black: unmount old bitmap before decoding new one so RAM never doubles
       const fadeOutMs = Math.min(260, Math.max(120, Math.round(transitionDurationMs * 0.3)));
-      let innerRaf = 0;
-      let outerRaf = 0;
 
       setLayers((prev) => prev.map((layer) => ({ ...layer, entering: false, exiting: true })));
 
       const swapTimer = window.setTimeout(() => {
+        pendingRevealRef.current = {
+          key: incomingKey,
+          direction: slot.direction,
+          markOthersExiting: false,
+          scheduleCleanup: false,
+        };
         setLayers([
           {
             key: incomingKey,
@@ -284,30 +385,40 @@ const MosaicPanel: React.FC<{
             kbSpec: null,
           },
         ]);
-        outerRaf = requestAnimationFrame(() => {
-          innerRaf = requestAnimationFrame(() => {
-            setLayers((prev) =>
-              prev.map((layer) =>
-                layer.key === incomingKey ? { ...layer, entering: false } : layer
-              )
-            );
-          });
-        });
+        if (isVideoItem(slot.photo)) {
+          triggerReveal(incomingKey);
+        } else {
+          revealTimersRef.current.fallback = window.setTimeout(
+            () => triggerReveal(incomingKey),
+            550
+          );
+        }
       }, fadeOutMs);
 
       return () => {
         window.clearTimeout(swapTimer);
-        cancelAnimationFrame(outerRaf);
-        cancelAnimationFrame(innerRaf);
+        if (pendingRevealRef.current?.key === incomingKey) {
+          pendingRevealRef.current = null;
+        }
+        clearRevealTimers();
       };
     }
+
+    // Hold the outgoing image visible while the incoming image finishes decoding (up to fallback timeout)
+    // so Wi-Fi or on-the-fly Nest transcodes never flash a blank dark box.
+    pendingRevealRef.current = {
+      key: incomingKey,
+      direction: slot.direction,
+      markOthersExiting: true,
+      scheduleCleanup: true,
+    };
 
     setLayers((prev) => {
       const latest = prev[prev.length - 1];
       const next: SlideLayer[] = [];
       if (latest) {
         // Preserve latest.kbSpec intact so the exiting photo holds its Ken Burns pose without snapping back
-        next.push({ ...latest, entering: false, exiting: true, direction: slot.direction });
+        next.push({ ...latest, entering: false, exiting: false });
       }
       next.push({
         key: incomingKey,
@@ -320,27 +431,31 @@ const MosaicPanel: React.FC<{
       return next;
     });
 
-    let innerRaf = 0;
-    const outerRaf = requestAnimationFrame(() => {
-      innerRaf = requestAnimationFrame(() => {
-        setLayers((prev) =>
-          prev.map((layer) =>
-            layer.key === incomingKey ? { ...layer, entering: false } : layer
-          )
-        );
-      });
-    });
-
-    const cleanup = window.setTimeout(() => {
-      setLayers((prev) => prev.filter((layer) => !layer.exiting || layer.key === incomingKey));
-    }, transitionDurationMs + (nestMode ? 40 : 140));
+    if (isVideoItem(slot.photo)) {
+      triggerReveal(incomingKey);
+    } else {
+      revealTimersRef.current.fallback = window.setTimeout(
+        () => triggerReveal(incomingKey),
+        nestMode ? 650 : 450
+      );
+    }
 
     return () => {
-      cancelAnimationFrame(outerRaf);
-      cancelAnimationFrame(innerRaf);
-      window.clearTimeout(cleanup);
+      if (pendingRevealRef.current?.key === incomingKey) {
+        pendingRevealRef.current = null;
+      }
+      clearRevealTimers();
     };
-  }, [slot.photo, slot.revision, slot.direction, transitionDurationMs, nestMode, simpleTransitions]);
+  }, [
+    slot.photo,
+    slot.revision,
+    slot.direction,
+    transitionDurationMs,
+    nestMode,
+    simpleTransitions,
+    clearRevealTimers,
+    triggerReveal,
+  ]);
 
   // Engage one-way Ken Burns motion when this single panel holds focus.
   // Once engaged on a layer, kbSpec is never cleared so the outgoing image never snaps back.
@@ -469,7 +584,9 @@ const MosaicPanel: React.FC<{
                   loading="eager"
                   referrerPolicy="no-referrer"
                   draggable={false}
+                  onLoad={() => triggerReveal(layer.key)}
                   onError={() => {
+                    triggerReveal(layer.key);
                     setFailedIds((prev) => {
                       const next = new Set(prev);
                       next.add(layer.photo.id);
@@ -480,10 +597,12 @@ const MosaicPanel: React.FC<{
                   style={
                     layer.kbSpec
                       ? {
+                          objectPosition: focalPointToObjectPosition(layer.photo.focalPoint),
                           transform: layer.kbSpec.transform,
                           transition: `transform ${layer.kbSpec.durationSec}s cubic-bezier(0.2, 0.05, 0.8, 0.95)`,
                         }
                       : {
+                          objectPosition: focalPointToObjectPosition(layer.photo.focalPoint),
                           transform: 'scale(1) translate3d(0, 0, 0)',
                         }
                   }
@@ -575,6 +694,29 @@ export const SlideshowCanvas: React.FC<SlideshowCanvasProps> = ({
   const videoShownAtRef = useRef<{ key: string; at: number } | null>(null);
   const pageBootAtRef = useRef<number>(Date.now());
   const refreshDueRef = useRef<boolean>(false);
+  const reloadCheckInFlightRef = useRef<boolean>(false);
+
+  // Probe /api/health before a scheduled reload so a momentary HA restart or Wi-Fi drop never strands a Nest Hub on a browser error screen
+  const safeReloadIfHealthy = useCallback(async () => {
+    if (reloadCheckInFlightRef.current) return;
+    reloadCheckInFlightRef.current = true;
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), 4000);
+    try {
+      const res = await fetch(resolveAppUrl('/api/health'), {
+        cache: 'no-store',
+        signal: controller.signal,
+      });
+      if (res.ok) {
+        window.location.reload();
+      }
+    } catch {
+      // Server temporarily unreachable — stay running smoothly from cache and retry on next tick
+    } finally {
+      window.clearTimeout(timer);
+      reloadCheckInFlightRef.current = false;
+    }
+  }, []);
 
   // Track document visibility so hidden Home Assistant Cast iframes pause timers & unload video decoders
   useEffect(() => {
@@ -584,7 +726,7 @@ export const SlideshowCanvas: React.FC<SlideshowCanvasProps> = ({
       if (!hidden) {
         setNow(new Date());
         if (refreshDueRef.current && autoRefreshHours > 0 && !managerOpen) {
-          window.location.reload();
+          void safeReloadIfHealthy();
         }
       }
     };
@@ -601,7 +743,7 @@ export const SlideshowCanvas: React.FC<SlideshowCanvasProps> = ({
       window.removeEventListener('pagehide', onPageHide);
       window.removeEventListener('pageshow', onPageShow);
     };
-  }, [autoRefreshHours, managerOpen]);
+  }, [autoRefreshHours, managerOpen, safeReloadIfHealthy]);
 
   // Scheduled quiet self-refresh to keep long-running Nest Hub Chromium WebViews free of heap fragmentation
   useEffect(() => {
@@ -615,49 +757,98 @@ export const SlideshowCanvas: React.FC<SlideshowCanvasProps> = ({
       if (document.visibilityState === 'hidden') {
         refreshDueRef.current = true;
       } else {
-        window.location.reload();
+        void safeReloadIfHealthy();
       }
     };
     checkDue();
     const id = window.setInterval(checkDue, 60_000);
     return () => window.clearInterval(id);
-  }, [autoRefreshHours, managerOpen]);
+  }, [autoRefreshHours, managerOpen, safeReloadIfHealthy]);
 
-  const effectiveState = useMemo(() => {
-    if (!nestMode) return state;
-    return {
-      ...state,
-      photos: state.photos.map((photo) => {
-        const encodedId = encodeURIComponent(photo.id);
-        const posterUrl = resolveAppUrl(
-          `/api/nest-media/${encodedId}?kind=poster&preset=${nestPreset}`
-        );
-        if (isVideoItem(photo)) {
-          if (nestVideosMode === 'poster_only') {
-            return {
-              ...photo,
-              mediaType: 'image' as const,
-              url: posterUrl,
-              posterUrl: undefined,
-            };
-          }
+  // Only remap Nest media URLs when photos or Nest media settings change — NOT on SSE presence/version updates
+  const effectivePhotos = useMemo(() => {
+    if (!nestMode) return photos;
+    return photos.map((photo) => {
+      const encodedId = encodeURIComponent(photo.id);
+      const posterUrl = resolveAppUrl(
+        `/api/nest-media/${encodedId}?kind=poster&preset=${nestPreset}`
+      );
+      if (isVideoItem(photo)) {
+        if (nestVideosMode === 'poster_only') {
           return {
             ...photo,
-            url: resolveAppUrl(
-              `/api/nest-media/${encodedId}?preset=${nestPreset}&audio=${nestStripAudio ? '0' : '1'}`
-            ),
-            posterUrl,
+            mediaType: 'image' as const,
+            url: posterUrl,
+            posterUrl: undefined,
           };
         }
         return {
           ...photo,
-          url: resolveAppUrl(`/api/nest-media/${encodedId}?preset=${nestPreset}`),
+          url: resolveAppUrl(
+            `/api/nest-media/${encodedId}?preset=${nestPreset}&audio=${nestStripAudio ? '0' : '1'}`
+          ),
+          posterUrl,
         };
-      }),
-    };
-  }, [state, nestMode, nestPreset, nestVideosMode, nestStripAudio]);
+      }
+      return {
+        ...photo,
+        url: resolveAppUrl(`/api/nest-media/${encodedId}?preset=${nestPreset}`),
+      };
+    });
+  }, [photos, nestMode, nestPreset, nestVideosMode, nestStripAudio]);
 
-  const playable = useMemo(() => resolvePlayablePhotos(effectiveState, now), [effectiveState, now]);
+  // Evaluate schedule rules only when the minute changes, and only recompute playable pool when the active rule ID actually switches.
+  // This prevents the 15-second clock tick from creating a new `pool` array reference and resetting the slideshow interval!
+  const scheduleMinuteKey =
+    settings.playbackMode === 'schedule'
+      ? `${now.getDay()}:${now.getHours()}:${now.getMinutes()}`
+      : '';
+
+  const activeScheduleRuleId = useMemo(() => {
+    if (settings.playbackMode !== 'schedule') return null;
+    return resolveActiveScheduleRule(state.schedules, now)?.id ?? null;
+    // Intentionally keyed on scheduleMinuteKey rather than every 15s `now` Date object
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [settings.playbackMode, state.schedules, scheduleMinuteKey]);
+
+  const playable = useMemo(() => {
+    if (settings.playbackMode === 'schedule' && activeScheduleRuleId) {
+      const rule = state.schedules.find((r) => r.id === activeScheduleRuleId);
+      if (rule) {
+        const gallery = galleries.find((g) => g.id === rule.galleryId);
+        const filtered = effectivePhotos.filter((p) => p.galleryIds.includes(rule.galleryId));
+        if (filtered.length > 0) {
+          return {
+            photos: filtered,
+            label: gallery ? gallery.name : rule.label,
+            activeRule: rule,
+            galleryId: rule.galleryId,
+          };
+        }
+      }
+    }
+    return resolvePlayablePhotos(
+      {
+        photos: effectivePhotos,
+        galleries,
+        schedules: state.schedules,
+        settings:
+          settings.playbackMode === 'schedule'
+            ? { ...settings, playbackMode: 'shuffle_all' }
+            : settings,
+      },
+      now
+    );
+    // Intentionally omits `now` and unrelated `settings` keys so clock ticks and non-playback edits never reset slideshow timers
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    effectivePhotos,
+    galleries,
+    state.schedules,
+    settings.playbackMode,
+    settings.activeGalleryId,
+    activeScheduleRuleId,
+  ]);
   const pool = playable.photos;
   const maxDistinctMedia = useMemo(() => {
     const videoCount = pool.filter((p) => isVideoItem(p)).length;
@@ -1097,6 +1288,29 @@ export const SlideshowCanvas: React.FC<SlideshowCanvasProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [poolKey, effectiveMaxPanels]);
 
+  // Sync in-place photo metadata updates (e.g. focalPoint or title edits via SSE) without resetting the spread
+  useEffect(() => {
+    const prev = slotsRef.current;
+    if (prev.length === 0 || pool.length === 0) return;
+    const byId = new Map(pool.map((item) => [item.id, item]));
+    let changed = false;
+    const nextSlots = prev.map((slot) => {
+      const fresh = byId.get(slot.photo.id);
+      if (!fresh) return slot;
+      const fpChanged =
+        (fresh.focalPoint?.x ?? 50) !== (slot.photo.focalPoint?.x ?? 50) ||
+        (fresh.focalPoint?.y ?? 50) !== (slot.photo.focalPoint?.y ?? 50);
+      const titleChanged = fresh.title !== slot.photo.title;
+      if (!fpChanged && !titleChanged) return slot;
+      changed = true;
+      return { ...slot, photo: fresh };
+    });
+    if (changed) {
+      slotsRef.current = nextSlots;
+      setSlots(nextSlots);
+    }
+  }, [pool]);
+
   // Track when the active video entered screen and enforce a hard 30s playback cap
   const activeVideoKey = useMemo(() => {
     const vid = slots.find((s) => isVideoItem(s.photo));
@@ -1504,6 +1718,7 @@ export const SlideshowCanvas: React.FC<SlideshowCanvasProps> = ({
                         playsInline
                         preload="metadata"
                         className="w-full h-full object-cover opacity-80"
+                        style={{ objectPosition: focalPointToObjectPosition(slot.photo.focalPoint) }}
                       />
                     )
                   ) : (
@@ -1513,6 +1728,7 @@ export const SlideshowCanvas: React.FC<SlideshowCanvasProps> = ({
                       decoding="async"
                       referrerPolicy="no-referrer"
                       className="w-full h-full object-cover opacity-80"
+                      style={{ objectPosition: focalPointToObjectPosition(slot.photo.focalPoint) }}
                     />
                   )}
                 </div>

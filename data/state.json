@@ -13,7 +13,11 @@
       "galleryIds": [
         "gal-architecture"
       ],
-      "uploadedAt": "2026-12-25T19:29:12.997Z"
+      "uploadedAt": "2026-12-25T19:29:12.997Z",
+      "focalPoint": {
+        "x": 25.4,
+        "y": 72.9
+      }
     },
     {
       "id": "sample-coastal-mist",
@@ -237,5 +241,5 @@
     "castBaseUrl": ""
   },
   "castDevices": [],
-  "version": 26
+  "version": 30
 }

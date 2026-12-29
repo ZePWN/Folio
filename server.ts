@@ -455,15 +455,23 @@ const castManager = new CastManager({
   getDevices: () => state.castDevices,
   getEffectiveBaseUrl: getEffectiveCastBaseUrl,
   onChange: () => {
-    broadcast('cast:updated', getCastOverview());
+    broadcast('cast:updated', getCastOverview(), 'manager');
   },
 });
 
-function broadcast(event: string, payload: unknown): void {
-  const data = `event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`;
+function broadcast(event: string, payload: unknown, targetRole?: 'display' | 'manager'): void {
+  let serialized: string | null = null;
   for (const [id, client] of sseClients.entries()) {
+    if (targetRole && client.role !== targetRole) continue;
+    if (client.res.writableEnded || client.res.destroyed) {
+      sseClients.delete(id);
+      continue;
+    }
+    if (serialized === null) {
+      serialized = `event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`;
+    }
     try {
-      client.res.write(data);
+      client.res.write(serialized);
     } catch {
       sseClients.delete(id);
     }
@@ -1145,16 +1153,19 @@ function safeUnlinkNestCacheForPhoto(photoId: string): void {
   if (!fs.existsSync(NEST_CACHE_DIR)) return;
   const prefix = `${sanitizeNestCachePrefix(photoId)}-`;
   try {
+    let removedAny = false;
     for (const entry of fs.readdirSync(NEST_CACHE_DIR)) {
       if (!entry.startsWith(prefix)) continue;
       const resolved = path.resolve(NEST_CACHE_DIR, entry);
       if (!resolved.startsWith(NEST_CACHE_DIR + path.sep)) continue;
       try {
         fs.unlinkSync(resolved);
+        removedAny = true;
       } catch {
         // ignore single file cleanup failure
       }
     }
+    if (removedAny) invalidateNestCacheStats();
   } catch {
     // ignore cache dir read failure
   }
@@ -1166,88 +1177,153 @@ function getNestCacheMaxBytes(): number {
   return Math.round(Math.max(50, Math.min(4096, mb)) * 1024 * 1024);
 }
 
-function getNestCacheStats(): NestCacheStats {
-  ensureDirs();
-  let fileCount = 0;
-  let totalBytes = 0;
-  try {
-    for (const entry of fs.readdirSync(NEST_CACHE_DIR)) {
-      if (entry.startsWith('tmp-')) continue;
-      const resolved = path.resolve(NEST_CACHE_DIR, entry);
-      if (!resolved.startsWith(NEST_CACHE_DIR + path.sep)) continue;
-      try {
-        const st = fs.statSync(resolved);
-        if (st.isFile()) {
-          fileCount += 1;
-          totalBytes += st.size;
-        }
-      } catch {
-        // ignore vanished file
-      }
-    }
-  } catch {
-    // ignore read failure
-  }
-  return { fileCount, totalBytes, maxBytes: getNestCacheMaxBytes() };
+let cachedNestStats: { fileCount: number; totalBytes: number; updatedAt: number } | null = null;
+let nestStatsScanInFlight: Promise<{ fileCount: number; totalBytes: number }> | null = null;
+let nestEvictInFlight: Promise<number> | null = null;
+const NEST_STATS_TTL_MS = 10_000;
+
+function invalidateNestCacheStats(): void {
+  cachedNestStats = null;
 }
 
-function enforceNestCacheLimit(protectPath?: string): number {
-  const maxBytes = getNestCacheMaxBytes();
-  if (maxBytes <= 0) return 0;
-  ensureDirs();
+function adjustNestCacheStatsDelta(fileDelta: number, byteDelta: number): void {
+  if (!cachedNestStats) return;
+  cachedNestStats = {
+    fileCount: Math.max(0, cachedNestStats.fileCount + fileDelta),
+    totalBytes: Math.max(0, cachedNestStats.totalBytes + byteDelta),
+    updatedAt: Date.now(),
+  };
+}
 
+async function scanNestCacheDirAsync(): Promise<
+  Array<{ resolved: string; size: number; lastUsed: number }>
+> {
+  ensureDirs();
   const entries: Array<{ resolved: string; size: number; lastUsed: number }> = [];
-  let totalBytes = 0;
+  let names: string[];
   try {
-    for (const entry of fs.readdirSync(NEST_CACHE_DIR)) {
-      if (entry.startsWith('tmp-')) continue;
-      const resolved = path.resolve(NEST_CACHE_DIR, entry);
-      if (!resolved.startsWith(NEST_CACHE_DIR + path.sep)) continue;
-      try {
-        const st = fs.statSync(resolved);
-        if (!st.isFile()) continue;
-        totalBytes += st.size;
-        entries.push({
-          resolved,
-          size: st.size,
-          lastUsed: Math.max(st.atimeMs || 0, st.mtimeMs || 0),
-        });
-      } catch {
-        // ignore vanished file
-      }
-    }
+    names = await fs.promises.readdir(NEST_CACHE_DIR);
   } catch {
-    return 0;
+    return entries;
   }
 
-  if (totalBytes <= maxBytes) return 0;
-
-  const targetBytes = Math.floor(maxBytes * 0.9);
-  entries.sort((a, b) => a.lastUsed - b.lastUsed);
-  let evicted = 0;
-  for (const item of entries) {
-    if (totalBytes <= targetBytes) break;
-    if (protectPath && item.resolved === protectPath) continue;
-    try {
-      fs.unlinkSync(item.resolved);
-      totalBytes -= item.size;
-      evicted += 1;
-    } catch {
-      // ignore single eviction failure
+  // Stat in small async batches to avoid blocking the event loop or exhausting FDs on Raspberry Pi
+  const BATCH_SIZE = 32;
+  for (let i = 0; i < names.length; i += BATCH_SIZE) {
+    const slice = names.slice(i, i + BATCH_SIZE);
+    const batchResults = await Promise.all(
+      slice.map(async (entry) => {
+        if (entry.startsWith('tmp-')) return null;
+        const resolved = path.resolve(NEST_CACHE_DIR, entry);
+        if (!resolved.startsWith(NEST_CACHE_DIR + path.sep)) return null;
+        try {
+          const st = await fs.promises.stat(resolved);
+          if (!st.isFile()) return null;
+          return {
+            resolved,
+            size: st.size,
+            lastUsed: Math.max(st.atimeMs || 0, st.mtimeMs || 0),
+          };
+        } catch {
+          return null;
+        }
+      })
+    );
+    for (const item of batchResults) {
+      if (item) entries.push(item);
     }
   }
-  return evicted;
+  return entries;
 }
 
-function clearNestCache(): number {
+async function getNestCacheStatsAsync(forceRefresh = false): Promise<NestCacheStats> {
+  if (!forceRefresh && cachedNestStats && Date.now() - cachedNestStats.updatedAt < NEST_STATS_TTL_MS) {
+    return {
+      fileCount: cachedNestStats.fileCount,
+      totalBytes: cachedNestStats.totalBytes,
+      maxBytes: getNestCacheMaxBytes(),
+    };
+  }
+
+  if (!nestStatsScanInFlight) {
+    nestStatsScanInFlight = (async () => {
+      const entries = await scanNestCacheDirAsync();
+      let totalBytes = 0;
+      for (const item of entries) totalBytes += item.size;
+      const next = { fileCount: entries.length, totalBytes, updatedAt: Date.now() };
+      cachedNestStats = next;
+      return { fileCount: next.fileCount, totalBytes: next.totalBytes };
+    })().finally(() => {
+      nestStatsScanInFlight = null;
+    });
+  }
+
+  const snapshot = await nestStatsScanInFlight;
+  return {
+    fileCount: snapshot.fileCount,
+    totalBytes: snapshot.totalBytes,
+    maxBytes: getNestCacheMaxBytes(),
+  };
+}
+
+function getNestCacheStatsSnapshot(): NestCacheStats {
+  return {
+    fileCount: cachedNestStats?.fileCount ?? 0,
+    totalBytes: cachedNestStats?.totalBytes ?? 0,
+    maxBytes: getNestCacheMaxBytes(),
+  };
+}
+
+function enforceNestCacheLimitAsync(protectPath?: string): Promise<number> {
+  const maxBytes = getNestCacheMaxBytes();
+  if (maxBytes <= 0) return Promise.resolve(0);
+  if (nestEvictInFlight) return nestEvictInFlight;
+
+  nestEvictInFlight = (async () => {
+    const entries = await scanNestCacheDirAsync();
+    let totalBytes = 0;
+    for (const item of entries) totalBytes += item.size;
+    cachedNestStats = { fileCount: entries.length, totalBytes, updatedAt: Date.now() };
+
+    if (totalBytes <= maxBytes) return 0;
+
+    const targetBytes = Math.floor(maxBytes * 0.9);
+    entries.sort((a, b) => a.lastUsed - b.lastUsed);
+    let evicted = 0;
+    for (const item of entries) {
+      if (totalBytes <= targetBytes) break;
+      if (protectPath && item.resolved === protectPath) continue;
+      try {
+        await fs.promises.unlink(item.resolved);
+        totalBytes -= item.size;
+        evicted += 1;
+      } catch {
+        // ignore single eviction failure
+      }
+    }
+    cachedNestStats = {
+      fileCount: Math.max(0, entries.length - evicted),
+      totalBytes: Math.max(0, totalBytes),
+      updatedAt: Date.now(),
+    };
+    return evicted;
+  })().finally(() => {
+    nestEvictInFlight = null;
+  });
+
+  return nestEvictInFlight;
+}
+
+async function clearNestCacheAsync(): Promise<number> {
   ensureDirs();
   let cleared = 0;
   try {
-    for (const entry of fs.readdirSync(NEST_CACHE_DIR)) {
+    const names = await fs.promises.readdir(NEST_CACHE_DIR);
+    for (const entry of names) {
       const resolved = path.resolve(NEST_CACHE_DIR, entry);
       if (!resolved.startsWith(NEST_CACHE_DIR + path.sep)) continue;
       try {
-        fs.unlinkSync(resolved);
+        await fs.promises.unlink(resolved);
         cleared += 1;
       } catch {
         // ignore single file failure
@@ -1256,6 +1332,7 @@ function clearNestCache(): number {
   } catch {
     // ignore
   }
+  cachedNestStats = { fileCount: 0, totalBytes: 0, updatedAt: Date.now() };
   return cleared;
 }
 
@@ -1285,11 +1362,25 @@ function resolvePhotoSourcePath(mediaUrl: string | undefined): string | null {
 
 async function detectImageExifRotationFilter(sourcePath: string): Promise<string | null> {
   try {
-    const rot = await exifr.rotation(sourcePath);
-    if (!rot) return null;
-    if (rot.deg === 90) return 'transpose=1';
-    if (rot.deg === 180) return 'hflip,vflip';
-    if (rot.deg === 270) return 'transpose=2';
+    const orientation = await exifr.orientation(sourcePath);
+    switch (orientation) {
+      case 2:
+        return 'hflip';
+      case 3:
+        return 'hflip,vflip';
+      case 4:
+        return 'vflip';
+      case 5:
+        return 'transpose=0';
+      case 6:
+        return 'transpose=1';
+      case 7:
+        return 'transpose=3';
+      case 8:
+        return 'transpose=2';
+      default:
+        return null;
+    }
   } catch {
     // Ignore files without EXIF orientation
   }
@@ -1329,7 +1420,7 @@ async function getOrBuildNestMedia(
 
   const outExt = wantsCrushedVideo ? '.mp4' : '.jpg';
   const contentType = wantsCrushedVideo ? 'video/mp4' : 'image/jpeg';
-  const audioFlag = wantsCrushedVideo ? (stripAudio ? 'mute' : 'audio') : 'img';
+  const audioFlag = wantsCrushedVideo ? (stripAudio ? 'mute' : 'audio') : 'img-v2';
   const sigHash = crypto
     .createHash('sha1')
     .update(`${stat.size}:${Math.round(stat.mtimeMs)}:${sourcePath}:${audioFlag}`)
@@ -1463,6 +1554,7 @@ async function getOrBuildNestMedia(
             ]
           : [
               '-y',
+              '-noautorotate',
               '-i',
               sourcePath!,
               '-frames:v',
@@ -1505,10 +1597,17 @@ async function getOrBuildNestMedia(
         }
       }
 
-      if (fs.existsSync(tmpOutPath) && fs.statSync(tmpOutPath).size > 0) {
-        fs.renameSync(tmpOutPath, cachePath);
-        enforceNestCacheLimit(cachePath);
-        return cachePath;
+      if (fs.existsSync(tmpOutPath)) {
+        const outStat = await fs.promises.stat(tmpOutPath);
+        if (outStat.size > 0) {
+          await fs.promises.rename(tmpOutPath, cachePath);
+          adjustNestCacheStatsDelta(1, outStat.size);
+          const maxBytes = getNestCacheMaxBytes();
+          if (maxBytes > 0 && (!cachedNestStats || cachedNestStats.totalBytes > maxBytes)) {
+            void enforceNestCacheLimitAsync(cachePath);
+          }
+          return cachePath;
+        }
       }
       cleanupTmp();
       return null;
@@ -1560,10 +1659,17 @@ const nestPrewarmState: NestPrewarmJobState = {
 };
 let nestPrewarmCancelRequested = false;
 
+async function getNestPrewarmStatusAsync(): Promise<NestPrewarmStatus> {
+  return {
+    ...nestPrewarmState,
+    stats: await getNestCacheStatsAsync(),
+  };
+}
+
 function getNestPrewarmStatus(): NestPrewarmStatus {
   return {
     ...nestPrewarmState,
-    stats: getNestCacheStats(),
+    stats: getNestCacheStatsSnapshot(),
   };
 }
 
@@ -1617,7 +1723,7 @@ function startNestPrewarm(): NestPrewarmStatus {
         }
         const maxBytes = getNestCacheMaxBytes();
         if (maxBytes > 0) {
-          const currentStats = getNestCacheStats();
+          const currentStats = await getNestCacheStatsAsync();
           if (currentStats.totalBytes >= Math.floor(maxBytes * 0.96)) {
             nestPrewarmState.stoppedReason = 'disk_limit';
             break;
@@ -1669,8 +1775,11 @@ function prewarmPhotosInBackground(photos: PhotoItem[]): void {
   void (async () => {
     for (const task of tasks) {
       const maxBytes = getNestCacheMaxBytes();
-      if (maxBytes > 0 && getNestCacheStats().totalBytes >= Math.floor(maxBytes * 0.96)) {
-        break;
+      if (maxBytes > 0) {
+        const stats = await getNestCacheStatsAsync();
+        if (stats.totalBytes >= Math.floor(maxBytes * 0.96)) {
+          break;
+        }
       }
       try {
         await getOrBuildNestMedia(task.photo, task.kind, preset, stripAudio);
@@ -1980,6 +2089,13 @@ async function startServer(): Promise<void> {
     const role = req.query.role === 'manager' ? 'manager' : 'display';
     const clientId = crypto.randomUUID();
 
+    try {
+      req.socket?.setKeepAlive?.(true, 30_000);
+      req.socket?.setNoDelay?.(true);
+    } catch {
+      // ignore socket option failure
+    }
+
     res.setHeader('Content-Type', 'text/event-stream');
     res.setHeader('Cache-Control', 'no-cache, no-transform');
     res.setHeader('Connection', 'keep-alive');
@@ -1989,20 +2105,27 @@ async function startServer(): Promise<void> {
     sseClients.set(clientId, { id: clientId, role, res });
 
     res.write(`event: init\ndata: ${JSON.stringify(publicState())}\n\n`);
-    broadcast('presence', { connectedDisplays: countConnectedDisplays() });
+    // Only manager consoles display connected display counts — avoid waking Cast displays
+    broadcast('presence', { connectedDisplays: countConnectedDisplays() }, 'manager');
 
     const keepAlive = setInterval(() => {
+      if (res.writableEnded || res.destroyed) {
+        clearInterval(keepAlive);
+        sseClients.delete(clientId);
+        return;
+      }
       try {
         res.write(': ping\n\n');
       } catch {
         clearInterval(keepAlive);
+        sseClients.delete(clientId);
       }
     }, 25000);
 
     req.on('close', () => {
       clearInterval(keepAlive);
       sseClients.delete(clientId);
-      broadcast('presence', { connectedDisplays: countConnectedDisplays() });
+      broadcast('presence', { connectedDisplays: countConnectedDisplays() }, 'manager');
     });
   });
 
@@ -2057,31 +2180,37 @@ async function startServer(): Promise<void> {
       res.status(404).json({ error: 'Media file not found' });
       return;
     }
-    res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+    // Never pin uncrushed fallback originals in Nest Hub cache for a year
+    res.setHeader(
+      'Cache-Control',
+      result.usedFallback ? 'no-store' : 'public, max-age=31536000, immutable'
+    );
     res.type(result.contentType);
     res.sendFile(result.filePath);
   });
 
-  app.get('/api/nest-cache/stats', (_req: Request, res: Response) => {
-    res.json(getNestCacheStats());
+  app.get('/api/nest-cache/stats', async (_req: Request, res: Response) => {
+    res.json(await getNestCacheStatsAsync(true));
   });
 
-  app.delete('/api/nest-cache', (_req: Request, res: Response) => {
+  app.delete('/api/nest-cache', async (_req: Request, res: Response) => {
     cancelNestPrewarm();
-    const clearedFiles = clearNestCache();
-    res.json({ ok: true, clearedFiles, stats: getNestCacheStats() });
+    const clearedFiles = await clearNestCacheAsync();
+    res.json({ ok: true, clearedFiles, stats: await getNestCacheStatsAsync(true) });
   });
 
-  app.get('/api/nest-cache/prewarm', (_req: Request, res: Response) => {
-    res.json(getNestPrewarmStatus());
+  app.get('/api/nest-cache/prewarm', async (_req: Request, res: Response) => {
+    res.json(await getNestPrewarmStatusAsync());
   });
 
-  app.post('/api/nest-cache/prewarm', (_req: Request, res: Response) => {
-    res.json(startNestPrewarm());
+  app.post('/api/nest-cache/prewarm', async (_req: Request, res: Response) => {
+    startNestPrewarm();
+    res.json(await getNestPrewarmStatusAsync());
   });
 
-  app.delete('/api/nest-cache/prewarm', (_req: Request, res: Response) => {
-    res.json(cancelNestPrewarm());
+  app.delete('/api/nest-cache/prewarm', async (_req: Request, res: Response) => {
+    cancelNestPrewarm();
+    res.json(await getNestPrewarmStatusAsync());
   });
 
   app.patch('/api/settings', (req: Request, res: Response) => {
@@ -2090,14 +2219,14 @@ async function startServer(): Promise<void> {
     const prevCastBaseUrl = state.settings.castBaseUrl ?? '';
     state.settings = sanitizeSettingsPatch(body, state.settings);
     if ((state.settings.nestCacheMaxMb ?? 500) !== prevCacheMaxMb) {
-      enforceNestCacheLimit();
+      void enforceNestCacheLimitAsync();
     }
     persistAndBroadcast('settings:updated', {
       settings: state.settings,
       version: state.version,
     });
     if ((state.settings.castBaseUrl ?? '') !== prevCastBaseUrl) {
-      broadcast('cast:updated', getCastOverview());
+      broadcast('cast:updated', getCastOverview(), 'manager');
     }
     res.json({ settings: state.settings, version: state.version });
   });
@@ -2416,6 +2545,29 @@ async function startServer(): Promise<void> {
         (gid: unknown): gid is string => typeof gid === 'string' && valid.has(gid)
       );
     }
+    if (req.body?.focalPoint !== undefined) {
+      if (req.body.focalPoint === null) {
+        delete photo.focalPoint;
+      } else if (
+        typeof req.body.focalPoint === 'object' &&
+        req.body.focalPoint !== null &&
+        typeof req.body.focalPoint.x === 'number' &&
+        typeof req.body.focalPoint.y === 'number' &&
+        Number.isFinite(req.body.focalPoint.x) &&
+        Number.isFinite(req.body.focalPoint.y)
+      ) {
+        const x = Math.round(Math.min(100, Math.max(0, req.body.focalPoint.x)) * 10) / 10;
+        const y = Math.round(Math.min(100, Math.max(0, req.body.focalPoint.y)) * 10) / 10;
+        if (Math.abs(x - 50) < 0.1 && Math.abs(y - 50) < 0.1) {
+          delete photo.focalPoint;
+        } else {
+          photo.focalPoint = { x, y };
+        }
+      } else {
+        res.status(400).json({ error: 'Invalid focalPoint coordinates' });
+        return;
+      }
+    }
     persistAndBroadcast('library:updated', publicState());
     res.json(photo);
   });
@@ -2682,7 +2834,7 @@ async function startServer(): Promise<void> {
     state.castDevices.push(device);
     saveStateAtomic(state);
     const overview = getCastOverview();
-    broadcast('cast:updated', overview);
+    broadcast('cast:updated', overview, 'manager');
     res.status(201).json({
       device: castManager.getDeviceWithStatus(device),
       overview,
@@ -2759,7 +2911,7 @@ async function startServer(): Promise<void> {
 
     saveStateAtomic(state);
     const overview = getCastOverview();
-    broadcast('cast:updated', overview);
+    broadcast('cast:updated', overview, 'manager');
     res.json({
       device: castManager.getDeviceWithStatus(target),
       overview,
@@ -2780,7 +2932,7 @@ async function startServer(): Promise<void> {
     }
     saveStateAtomic(state);
     const overview = getCastOverview();
-    broadcast('cast:updated', overview);
+    broadcast('cast:updated', overview, 'manager');
     res.json({ ok: true, overview });
   });
 
@@ -2932,12 +3084,28 @@ async function startServer(): Promise<void> {
     app.use(vite.middlewares);
   } else {
     const distDir = path.join(__dirname, 'dist');
-    app.use(express.static(distDir));
+    app.use(
+      '/assets',
+      express.static(path.join(distDir, 'assets'), {
+        maxAge: '1y',
+        immutable: true,
+      })
+    );
+    app.use(
+      express.static(distDir, {
+        setHeaders: (res, filePath) => {
+          if (filePath.endsWith('index.html')) {
+            res.setHeader('Cache-Control', 'no-cache');
+          }
+        },
+      })
+    );
     app.get('*', (req: Request, res: Response) => {
       if (req.path.startsWith('/api/')) {
         res.status(404).json({ error: 'API route not found' });
         return;
       }
+      res.setHeader('Cache-Control', 'no-cache');
       res.sendFile(path.join(distDir, 'index.html'));
     });
   }

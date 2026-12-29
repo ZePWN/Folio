@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   CalendarClock,
   Check,
+  Crosshair,
   FileArchive,
   FolderMinus,
   FolderPlus,
@@ -19,14 +20,24 @@ import {
 import { api } from '../../lib/api';
 import {
   classifyAspectRatio,
+  focalPointToObjectPosition,
   formatBytes,
   formatDuration,
+  isCustomFocalPoint,
   isVideoItem,
   resolveActiveScheduleRule,
 } from '../../shared/types';
-import type { DisplaySettings, Gallery, PhotoItem, PlaybackMode, ScheduleRule } from '../../shared/types';
+import type {
+  DisplaySettings,
+  FocalPoint,
+  Gallery,
+  PhotoItem,
+  PlaybackMode,
+  ScheduleRule,
+} from '../../shared/types';
 import { ConfirmModal } from '../ConfirmModal';
 import { EditGalleryModal } from './EditGalleryModal';
+import { FocalPointEditor } from './FocalPointEditor';
 import { UploadQueuePanel } from './UploadQueuePanel';
 import type { UploadQueueItem } from './UploadQueuePanel';
 
@@ -141,6 +152,8 @@ export const GalleriesTab: React.FC<GalleriesTabProps> = ({
   const [editingPhoto, setEditingPhoto] = useState<PhotoItem | null>(null);
   const [editTitle, setEditTitle] = useState('');
   const [editGalleries, setEditGalleries] = useState<Set<string>>(() => new Set());
+  const [editFocalPoint, setEditFocalPoint] = useState<FocalPoint>({ x: 50, y: 50 });
+  const [focusCanvasOnOpen, setFocusCanvasOnOpen] = useState(false);
   const [confirmDeletePhotos, setConfirmDeletePhotos] = useState<{ ids: string[]; label: string } | null>(null);
 
   // Schedules state
@@ -489,10 +502,12 @@ export const GalleriesTab: React.FC<GalleriesTabProps> = ({
     });
   };
 
-  const openPhotoEditor = (photo: PhotoItem) => {
+  const openPhotoEditor = (photo: PhotoItem, focusCrosshair = false) => {
     setEditingPhoto(photo);
     setEditTitle(photo.title);
     setEditGalleries(new Set(photo.galleryIds));
+    setEditFocalPoint(photo.focalPoint ? { ...photo.focalPoint } : { x: 50, y: 50 });
+    setFocusCanvasOnOpen(focusCrosshair);
   };
 
   const savePhotoEditor = async () => {
@@ -501,10 +516,11 @@ export const GalleriesTab: React.FC<GalleriesTabProps> = ({
       await api.updatePhoto(editingPhoto.id, {
         title: editTitle.trim() || editingPhoto.title,
         galleryIds: Array.from(editGalleries),
+        focalPoint: isCustomFocalPoint(editFocalPoint) ? editFocalPoint : null,
       });
       await onRefresh();
       setEditingPhoto(null);
-      onToast('Photo details updated.');
+      onToast(isVideoItem(editingPhoto) ? 'Video details updated.' : 'Photo details updated.');
     } catch (err) {
       onToast(err instanceof Error ? err.message : 'Could not update photo.', 'error');
     }
@@ -769,6 +785,7 @@ export const GalleriesTab: React.FC<GalleriesTabProps> = ({
                     playsInline
                     preload="metadata"
                     className="w-full h-full object-cover"
+                    style={{ objectPosition: focalPointToObjectPosition(photos[0].focalPoint) }}
                   />
                 ) : (
                   <img
@@ -776,6 +793,7 @@ export const GalleriesTab: React.FC<GalleriesTabProps> = ({
                     alt="All Photographs"
                     referrerPolicy="no-referrer"
                     className="w-full h-full object-cover"
+                    style={{ objectPosition: focalPointToObjectPosition(photos[0].focalPoint) }}
                   />
                 )
               ) : (
@@ -863,6 +881,7 @@ export const GalleriesTab: React.FC<GalleriesTabProps> = ({
                         playsInline
                         preload="metadata"
                         className="w-full h-full object-cover"
+                        style={{ objectPosition: focalPointToObjectPosition(cover.focalPoint) }}
                       />
                     ) : (
                       <img
@@ -870,6 +889,7 @@ export const GalleriesTab: React.FC<GalleriesTabProps> = ({
                         alt={g.name}
                         referrerPolicy="no-referrer"
                         className="w-full h-full object-cover"
+                        style={{ objectPosition: focalPointToObjectPosition(cover.focalPoint) }}
                       />
                     )
                   ) : (
@@ -1244,6 +1264,7 @@ export const GalleriesTab: React.FC<GalleriesTabProps> = ({
                         preload="metadata"
                         onClick={() => openPhotoEditor(photo)}
                         className="w-full h-full object-cover cursor-pointer transition-transform duration-500 group-hover:scale-[1.03]"
+                        style={{ objectPosition: focalPointToObjectPosition(photo.focalPoint) }}
                       />
                     ) : (
                       <img
@@ -1252,6 +1273,7 @@ export const GalleriesTab: React.FC<GalleriesTabProps> = ({
                         referrerPolicy="no-referrer"
                         onClick={() => openPhotoEditor(photo)}
                         className="w-full h-full object-cover cursor-pointer transition-transform duration-500 group-hover:scale-[1.03]"
+                        style={{ objectPosition: focalPointToObjectPosition(photo.focalPoint) }}
                       />
                     )}
                     {isVideoItem(photo) && (
@@ -1273,6 +1295,30 @@ export const GalleriesTab: React.FC<GalleriesTabProps> = ({
                       }`}
                     >
                       <Check className="w-3.5 h-3.5 stroke-[2.5]" />
+                    </button>
+                    <button
+                      type="button"
+                      aria-label={
+                        isCustomFocalPoint(photo.focalPoint)
+                          ? `Adjust custom focus point for ${photo.title}`
+                          : `Set focus point for ${photo.title}`
+                      }
+                      title={
+                        isCustomFocalPoint(photo.focalPoint)
+                          ? `Custom focus point (${Math.round(photo.focalPoint!.x)}%, ${Math.round(photo.focalPoint!.y)}%) — click to adjust`
+                          : 'Set focus point'
+                      }
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        openPhotoEditor(photo, true);
+                      }}
+                      className={`absolute top-2.5 right-2.5 h-6 w-6 rounded-md border flex items-center justify-center transition-all cursor-pointer ${
+                        isCustomFocalPoint(photo.focalPoint)
+                          ? 'bg-black/75 border-[#e5a93b]/85 text-[#e5a93b] opacity-100'
+                          : 'bg-black/60 border-white/25 text-[#f4f4f5] opacity-0 group-hover:opacity-100 focus:opacity-100 hover:border-[#e5a93b] hover:text-[#e5a93b]'
+                      }`}
+                    >
+                      <Crosshair className="w-3.5 h-3.5" />
                     </button>
                   </div>
 
@@ -1448,36 +1494,26 @@ export const GalleriesTab: React.FC<GalleriesTabProps> = ({
         onClose={() => setEditingGallery(null)}
       />
 
-      {/* Photo Edit Modal */}
+      {/* Photo & Video Edit Modal with Interactive Focus Crosshair */}
       {editingPhoto && (
         <div
           className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4"
           onClick={() => setEditingPhoto(null)}
         >
           <div
-            className="w-full max-w-3xl rounded-xl bg-[#141416] border border-[#262629] overflow-hidden grid grid-cols-1 md:grid-cols-2 shadow-2xl"
+            className="w-full max-w-4xl max-h-[90vh] overflow-y-auto md:overflow-hidden rounded-xl bg-[#141416] border border-[#262629] grid grid-cols-1 md:grid-cols-12 shadow-2xl"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="bg-[#08080a] flex items-center justify-center min-h-[240px]">
-              {isVideoItem(editingPhoto) ? (
-                <video
-                  src={editingPhoto.url}
-                  poster={editingPhoto.posterUrl}
-                  controls
-                  playsInline
-                  className="w-full h-full max-h-[460px] object-contain"
-                />
-              ) : (
-                <img
-                  src={editingPhoto.url}
-                  alt={editingPhoto.title}
-                  referrerPolicy="no-referrer"
-                  className="w-full h-full max-h-[460px] object-contain"
-                />
-              )}
+            <div className="md:col-span-7 flex flex-col">
+              <FocalPointEditor
+                photo={editingPhoto}
+                focalPoint={editFocalPoint}
+                onChange={setEditFocalPoint}
+                autoFocusCanvas={focusCanvasOnOpen}
+              />
             </div>
 
-            <div className="p-6 flex flex-col gap-5">
+            <div className="md:col-span-5 p-6 flex flex-col gap-5 md:overflow-y-auto folio-scroll">
               <div className="flex items-start justify-between gap-4">
                 <div>
                   <h3 className="font-[var(--font-display)] text-lg font-medium text-[#f4f4f5]">

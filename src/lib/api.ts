@@ -120,7 +120,12 @@ export const api = {
     });
   },
 
-  updatePhoto: (id: string, patch: Partial<Pick<PhotoItem, 'title' | 'galleryIds'>>) =>
+  updatePhoto: (
+    id: string,
+    patch: Partial<Pick<PhotoItem, 'title' | 'galleryIds'>> & {
+      focalPoint?: PhotoItem['focalPoint'] | null;
+    }
+  ) =>
     jsonRequest<PhotoItem>(`/api/photos/${encodeURIComponent(id)}`, {
       method: 'PATCH',
       body: JSON.stringify(patch),

@@ -3,7 +3,7 @@
 // with disableIdleTimeout: true prevents Google's 10-minute idle timeout without recasting.
 
 interface CastReceiverContextLike {
-  start(options?: { disableIdleTimeout?: boolean }): void;
+  start(options?: { disableIdleTimeout?: boolean; statusText?: string }): void;
 }
 
 interface CastGlobal {
@@ -26,12 +26,21 @@ const CAF_RECEIVER_SDK_URL =
 let keepAliveInitialized = false;
 let sdkLoading = false;
 
+export function isCastReceiverEnvironment(): boolean {
+  if (typeof window === 'undefined' || typeof navigator === 'undefined') return false;
+  if (window.cast) return true;
+  return /CrKey|Fuchsia/i.test(navigator.userAgent || '');
+}
+
 function startReceiverContext(): void {
   if (keepAliveInitialized) return;
   try {
     const context = window.cast?.framework?.CastReceiverContext?.getInstance();
     if (!context) return;
-    context.start({ disableIdleTimeout: true });
+    context.start({
+      disableIdleTimeout: true,
+      statusText: 'Folio',
+    });
     keepAliveInitialized = true;
   } catch {
     // Gracefully ignore when not running inside a native Cast receiver shell

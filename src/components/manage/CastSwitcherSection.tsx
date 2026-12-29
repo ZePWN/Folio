@@ -18,7 +18,7 @@ import {
   Tv,
   X,
 } from 'lucide-react';
-import { api, resolveAppUrl } from '../../lib/api';
+import { api } from '../../lib/api';
 import type {
   CastDeviceWithStatus,
   CastOverviewResponse,
@@ -152,21 +152,17 @@ export const CastSwitcherSection: React.FC<CastSwitcherSectionProps> = ({
     void loadOverview();
   }, [loadOverview]);
 
-  // Listen for live cast:updated SSE updates so timers & states stay synced across tabs
+  // Listen for live cast:updated events forwarded from App.tsx's shared SSE stream
   useEffect(() => {
-    const source = new EventSource(resolveAppUrl('/api/events?role=manager'));
     const onCastUpdated = (ev: Event) => {
-      try {
-        const next = JSON.parse((ev as MessageEvent).data) as CastOverviewResponse;
+      const next = (ev as CustomEvent<CastOverviewResponse>).detail;
+      if (next && Array.isArray(next.devices)) {
         setOverview(next);
-      } catch {
-        // ignore malformed payload
       }
     };
-    source.addEventListener('cast:updated', onCastUpdated);
+    window.addEventListener('folio:cast-updated', onCastUpdated);
     return () => {
-      source.removeEventListener('cast:updated', onCastUpdated);
-      source.close();
+      window.removeEventListener('folio:cast-updated', onCastUpdated);
     };
   }, []);
 

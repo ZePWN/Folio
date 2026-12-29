@@ -1,6 +1,6 @@
 name: "Folio Gallery"
 description: "Minimalist magazine-style digital art gallery and screensaver with dynamic aspect-ratio layouts, live remote management, weather, and EXIF overlays."
-version: "1.2.1"
+version: "1.3.0"
 slug: "folio_gallery"
 url: "https://github.com/ZePWN/Folio"
 image: "ghcr.io/zepwn/folio"

@@ -292,17 +292,42 @@ export async function discoverCastDevices(
   };
 }
 
+function isTransientCastError(err: unknown): boolean {
+  const msg = (err instanceof Error ? err.message : String(err || '')).toLowerCase();
+  return (
+    msg.includes('timed out') ||
+    msg.includes('did not respond') ||
+    msg.includes('closed the connection') ||
+    msg.includes('econnreset') ||
+    msg.includes('epipe') ||
+    msg.includes('etimedout') ||
+    msg.includes('econnrefused')
+  );
+}
+
 async function withCastConnection<T>(
   host: string,
   port: number,
   timeoutMs: number,
-  task: (conn: CastV2Connection) => Promise<T>
+  task: (conn: CastV2Connection) => Promise<T>,
+  retries = 0
 ): Promise<T> {
-  const conn = await CastV2Connection.connect(host, port, timeoutMs);
-  try {
-    return await task(conn);
-  } finally {
-    conn.close();
+  let attempt = 0;
+  while (true) {
+    let conn: CastV2Connection | null = null;
+    try {
+      conn = await CastV2Connection.connect(host, port, timeoutMs);
+      return await task(conn);
+    } catch (err) {
+      if (attempt < retries && isTransientCastError(err)) {
+        attempt += 1;
+        await sleep(550);
+        continue;
+      }
+      throw err;
+    } finally {
+      conn?.close();
+    }
   }
 }
 
@@ -312,47 +337,60 @@ export async function castUrlToDevice(host: string, port: number, url: string): 
   const urlCheck = validateHttpUrl(url, { label: 'Cast URL' });
   if (!urlCheck.ok) throw new Error(urlCheck.error);
 
-  await withCastConnection(hostCheck.value, port, CAST_OP_TIMEOUT_MS, async (conn) => {
-    // Stop any running app first (essential when switching URLs because DashCast force=true replaces the receiver page)
-    try {
-      const status = await conn.getStatus(4000);
-      const apps = Array.isArray(status.applications) ? status.applications : [];
-      let stoppedAny = false;
-      for (const app of apps) {
-        if (app.sessionId && !app.isIdleScreen) {
-          await conn.stopSession(app.sessionId, 4000);
-          stoppedAny = true;
+  // Retry once on transient TLS/timeout errors (Nest Hubs often drop the first handshake waking from sleep)
+  await withCastConnection(
+    hostCheck.value,
+    port,
+    CAST_OP_TIMEOUT_MS,
+    async (conn) => {
+      // Stop any running app first (essential when switching URLs because DashCast force=true replaces the receiver page)
+      try {
+        const status = await conn.getStatus(4000);
+        const apps = Array.isArray(status.applications) ? status.applications : [];
+        let stoppedAny = false;
+        for (const app of apps) {
+          if (app.sessionId && !app.isIdleScreen) {
+            await conn.stopSession(app.sessionId, 4000);
+            stoppedAny = true;
+          }
         }
+        if (stoppedAny) {
+          await sleep(600);
+        }
+      } catch {
+        // Proceed to launch even if querying status failed
       }
-      if (stoppedAny) {
-        await sleep(600);
-      }
-    } catch {
-      // Proceed to launch even if querying status failed
-    }
 
-    const session = await conn.launchDashCast(8000);
-    await sleep(350);
-    conn.sendDashCastUrl(session.transportId!, urlCheck.value);
-    // Allow frame to flush over TLS before tearing down sender connection
-    await sleep(450);
-  });
+      const session = await conn.launchDashCast(8000);
+      await sleep(350);
+      await conn.sendDashCastUrl(session.transportId!, urlCheck.value);
+      // Allow DashCast receiver to ingest URL before tearing down sender connection
+      await sleep(450);
+    },
+    1
+  );
 }
 
 export async function stopCastOnDevice(host: string, port: number): Promise<void> {
   const hostCheck = validateCastHost(host);
   if (!hostCheck.ok) throw new Error(hostCheck.error);
 
-  await withCastConnection(hostCheck.value, port, CAST_OP_TIMEOUT_MS, async (conn) => {
-    const status = await conn.getStatus(4000);
-    const apps = Array.isArray(status.applications) ? status.applications : [];
-    for (const app of apps) {
-      if (app.sessionId && !app.isIdleScreen) {
-        await conn.stopSession(app.sessionId, 4000);
+  await withCastConnection(
+    hostCheck.value,
+    port,
+    CAST_OP_TIMEOUT_MS,
+    async (conn) => {
+      const status = await conn.getStatus(4000);
+      const apps = Array.isArray(status.applications) ? status.applications : [];
+      for (const app of apps) {
+        if (app.sessionId && !app.isIdleScreen) {
+          await conn.stopSession(app.sessionId, 4000);
+        }
       }
-    }
-    await sleep(200);
-  });
+      await sleep(200);
+    },
+    1
+  );
 }
 
 export async function queryCastDeviceStatus(
@@ -417,6 +455,7 @@ export async function queryCastDeviceStatus(
 export class CastManager {
   private runtime = new Map<string, CastDeviceRuntimeStatus>();
   private returnTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private deviceQueues = new Map<string, Promise<unknown>>();
   private getDevices: () => CastDevice[];
   private getEffectiveBaseUrl: () => string;
   private onChange: () => void;
@@ -429,6 +468,19 @@ export class CastManager {
     this.getDevices = opts.getDevices;
     this.getEffectiveBaseUrl = opts.getEffectiveBaseUrl;
     this.onChange = opts.onChange;
+  }
+
+  // Serialize Cast operations per device so concurrent webhooks/timers/clicks never race on port 8009
+  private enqueueDeviceOp<T>(deviceId: string, op: () => Promise<T>): Promise<T> {
+    const prev = this.deviceQueues.get(deviceId) || Promise.resolve();
+    const next = prev.catch(() => undefined).then(op);
+    const tail = next.finally(() => {
+      if (this.deviceQueues.get(deviceId) === tail) {
+        this.deviceQueues.delete(deviceId);
+      }
+    });
+    this.deviceQueues.set(deviceId, tail);
+    return next;
   }
 
   private getOrInitRuntime(deviceId: string): CastDeviceRuntimeStatus {
@@ -455,6 +507,7 @@ export class CastManager {
   removeDeviceRuntime(deviceId: string): void {
     this.clearReturnTimer(deviceId);
     this.runtime.delete(deviceId);
+    this.deviceQueues.delete(deviceId);
   }
 
   getDeviceWithStatus(device: CastDevice): CastDeviceWithStatus {
@@ -479,143 +532,183 @@ export class CastManager {
     return devices.find((d) => d.isDefault) || devices[0];
   }
 
-  async castFolio(deviceId?: string | null): Promise<CastDeviceWithStatus> {
-    const device = this.resolveDevice(deviceId);
-    if (!device) {
+  async castFolio(
+    deviceId?: string | null,
+    options?: { onlyIfDashCastActive?: boolean }
+  ): Promise<CastDeviceWithStatus> {
+    const initialDevice = this.resolveDevice(deviceId);
+    if (!initialDevice) {
       throw new Error('No saved Cast display found. Add a Nest Hub or Chromecast first.');
     }
 
-    const url = buildEffectiveFolioUrl(device, this.getEffectiveBaseUrl());
-    const rt = this.getOrInitRuntime(device.id);
-    this.clearReturnTimer(device.id);
-    rt.busy = true;
-    rt.lastError = null;
-    this.onChange();
+    return this.enqueueDeviceOp(initialDevice.id, async () => {
+      const device = this.resolveDevice(initialDevice.id);
+      if (!device) {
+        throw new Error('Cast display was removed.');
+      }
 
-    try {
-      await castUrlToDevice(device.host, device.port, url);
-      rt.mode = 'folio';
-      rt.appName = 'Folio';
-      rt.statusText = 'Displaying Folio';
-      rt.returnAt = null;
+      const rt = this.getOrInitRuntime(device.id);
+      this.clearReturnTimer(device.id);
+
+      // When triggered by an auto-return timer, avoid hijacking the screen if someone opened another app (e.g. YouTube/Spotify)
+      if (options?.onlyIfDashCastActive) {
+        const probe = await queryCastDeviceStatus(device.host, device.port);
+        if (probe.reachable && !probe.isIdle && probe.appId && probe.appId !== DASHCAST_APP_ID) {
+          rt.mode = 'other';
+          rt.appName = probe.appName || 'Another App';
+          rt.statusText = probe.statusText || null;
+          rt.returnAt = null;
+          rt.lastError = null;
+          rt.lastCheckedAt = new Date().toISOString();
+          this.onChange();
+          return this.getDeviceWithStatus(device);
+        }
+      }
+
+      const url = buildEffectiveFolioUrl(device, this.getEffectiveBaseUrl());
+      rt.busy = true;
       rt.lastError = null;
-      rt.lastCheckedAt = new Date().toISOString();
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Failed to cast Folio.';
-      rt.mode = 'offline';
-      rt.lastError = msg;
-      rt.lastCheckedAt = new Date().toISOString();
-      throw new Error(msg);
-    } finally {
-      rt.busy = false;
       this.onChange();
-    }
 
-    return this.getDeviceWithStatus(device);
+      try {
+        await castUrlToDevice(device.host, device.port, url);
+        rt.mode = 'folio';
+        rt.appName = 'Folio';
+        rt.statusText = 'Displaying Folio';
+        rt.returnAt = null;
+        rt.lastError = null;
+        rt.lastCheckedAt = new Date().toISOString();
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Failed to cast Folio.';
+        rt.mode = 'offline';
+        rt.lastError = msg;
+        rt.lastCheckedAt = new Date().toISOString();
+        throw new Error(msg);
+      } finally {
+        rt.busy = false;
+        this.onChange();
+      }
+
+      return this.getDeviceWithStatus(device);
+    });
   }
 
   async castDashboard(
     deviceId?: string | null,
     options?: { returnMinutesOverride?: number; urlOverride?: string }
   ): Promise<CastDeviceWithStatus> {
-    const device = this.resolveDevice(deviceId);
-    if (!device) {
+    const initialDevice = this.resolveDevice(deviceId);
+    if (!initialDevice) {
       throw new Error('No saved Cast display found. Add a Nest Hub or Chromecast first.');
     }
 
-    const rawUrl = options?.urlOverride?.trim() || device.dashboardUrl.trim();
+    const rawUrl = options?.urlOverride?.trim() || initialDevice.dashboardUrl.trim();
     const urlCheck = validateHttpUrl(rawUrl, { label: 'Home Assistant Dashboard URL' });
     if (!urlCheck.ok) {
       throw new Error(
-        device.dashboardUrl
+        initialDevice.dashboardUrl
           ? urlCheck.error
-          : `Set a Home Assistant Dashboard URL for "${device.name}" before casting the dashboard.`
+          : `Set a Home Assistant Dashboard URL for "${initialDevice.name}" before casting the dashboard.`
       );
     }
 
-    const rt = this.getOrInitRuntime(device.id);
-    this.clearReturnTimer(device.id);
-    rt.busy = true;
-    rt.lastError = null;
-    this.onChange();
-
-    try {
-      await castUrlToDevice(device.host, device.port, urlCheck.value);
-      rt.mode = 'dashboard';
-      rt.appName = 'Dashboard';
-      rt.statusText = 'Showing Home Assistant dashboard';
-      rt.lastError = null;
-      rt.lastCheckedAt = new Date().toISOString();
-
-      const returnMinutes =
-        options?.returnMinutesOverride !== undefined
-          ? validateCastAutoReturnMinutes(options.returnMinutesOverride, device.autoReturnMinutes)
-          : device.autoReturnMinutes;
-
-      if (returnMinutes > 0) {
-        const delayMs = returnMinutes * 60_000;
-        rt.returnAt = new Date(Date.now() + delayMs).toISOString();
-        const targetId = device.id;
-        const timer = setTimeout(() => {
-          this.returnTimers.delete(targetId);
-          void this.castFolio(targetId).catch((err) => {
-            console.warn(
-              `Auto-return to Folio failed for display ${targetId}:`,
-              err instanceof Error ? err.message : err
-            );
-          });
-        }, delayMs);
-        this.returnTimers.set(targetId, timer);
-      } else {
-        rt.returnAt = null;
+    return this.enqueueDeviceOp(initialDevice.id, async () => {
+      const device = this.resolveDevice(initialDevice.id);
+      if (!device) {
+        throw new Error('Cast display was removed.');
       }
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Failed to cast dashboard.';
-      rt.mode = 'offline';
-      rt.returnAt = null;
-      rt.lastError = msg;
-      rt.lastCheckedAt = new Date().toISOString();
-      throw new Error(msg);
-    } finally {
-      rt.busy = false;
-      this.onChange();
-    }
 
-    return this.getDeviceWithStatus(device);
+      const rt = this.getOrInitRuntime(device.id);
+      this.clearReturnTimer(device.id);
+      rt.busy = true;
+      rt.lastError = null;
+      this.onChange();
+
+      try {
+        await castUrlToDevice(device.host, device.port, urlCheck.value);
+        rt.mode = 'dashboard';
+        rt.appName = 'Dashboard';
+        rt.statusText = 'Showing Home Assistant dashboard';
+        rt.lastError = null;
+        rt.lastCheckedAt = new Date().toISOString();
+
+        const returnMinutes =
+          options?.returnMinutesOverride !== undefined
+            ? validateCastAutoReturnMinutes(options.returnMinutesOverride, device.autoReturnMinutes)
+            : device.autoReturnMinutes;
+
+        if (returnMinutes > 0) {
+          const delayMs = returnMinutes * 60_000;
+          rt.returnAt = new Date(Date.now() + delayMs).toISOString();
+          const targetId = device.id;
+          const timer = setTimeout(() => {
+            this.returnTimers.delete(targetId);
+            void this.castFolio(targetId, { onlyIfDashCastActive: true }).catch((err) => {
+              console.warn(
+                `Auto-return to Folio failed for display ${targetId}:`,
+                err instanceof Error ? err.message : err
+              );
+            });
+          }, delayMs);
+          this.returnTimers.set(targetId, timer);
+        } else {
+          rt.returnAt = null;
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Failed to cast dashboard.';
+        rt.mode = 'offline';
+        rt.returnAt = null;
+        rt.lastError = msg;
+        rt.lastCheckedAt = new Date().toISOString();
+        throw new Error(msg);
+      } finally {
+        rt.busy = false;
+        this.onChange();
+      }
+
+      return this.getDeviceWithStatus(device);
+    });
   }
 
   async stopDevice(deviceId?: string | null): Promise<CastDeviceWithStatus> {
-    const device = this.resolveDevice(deviceId);
-    if (!device) {
+    const initialDevice = this.resolveDevice(deviceId);
+    if (!initialDevice) {
       throw new Error('No saved Cast display found.');
     }
 
-    const rt = this.getOrInitRuntime(device.id);
-    this.clearReturnTimer(device.id);
-    rt.busy = true;
-    rt.lastError = null;
-    this.onChange();
+    return this.enqueueDeviceOp(initialDevice.id, async () => {
+      const device = this.resolveDevice(initialDevice.id);
+      if (!device) {
+        throw new Error('Cast display was removed.');
+      }
 
-    try {
-      await stopCastOnDevice(device.host, device.port);
-      rt.mode = 'idle';
-      rt.appName = null;
-      rt.statusText = 'Idle';
-      rt.returnAt = null;
+      const rt = this.getOrInitRuntime(device.id);
+      this.clearReturnTimer(device.id);
+      rt.busy = true;
       rt.lastError = null;
-      rt.lastCheckedAt = new Date().toISOString();
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Failed to stop casting.';
-      rt.mode = 'offline';
-      rt.lastError = msg;
-      rt.lastCheckedAt = new Date().toISOString();
-      throw new Error(msg);
-    } finally {
-      rt.busy = false;
       this.onChange();
-    }
 
-    return this.getDeviceWithStatus(device);
+      try {
+        await stopCastOnDevice(device.host, device.port);
+        rt.mode = 'idle';
+        rt.appName = null;
+        rt.statusText = 'Idle';
+        rt.returnAt = null;
+        rt.lastError = null;
+        rt.lastCheckedAt = new Date().toISOString();
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Failed to stop casting.';
+        rt.mode = 'offline';
+        rt.lastError = msg;
+        rt.lastCheckedAt = new Date().toISOString();
+        throw new Error(msg);
+      } finally {
+        rt.busy = false;
+        this.onChange();
+      }
+
+      return this.getDeviceWithStatus(device);
+    });
   }
 
   async refreshDeviceStatus(deviceId: string): Promise<CastDeviceWithStatus | null> {

@@ -12,6 +12,11 @@ export interface PhotoExif {
   location?: string;
 }
 
+export interface FocalPoint {
+  x: number; // 0..100 percentage from left
+  y: number; // 0..100 percentage from top
+}
+
 export interface PhotoItem {
   id: string;
   filename: string;
@@ -28,6 +33,7 @@ export interface PhotoItem {
   galleryIds: string[];
   uploadedAt: string;
   exif?: PhotoExif;
+  focalPoint?: FocalPoint;
 }
 
 export interface Gallery {
@@ -424,4 +430,16 @@ export function formatDuration(seconds?: number): string {
   const mins = Math.floor(total / 60);
   const secs = total % 60;
   return `${mins}:${String(secs).padStart(2, '0')}`;
+}
+
+export function isCustomFocalPoint(fp?: FocalPoint | null): boolean {
+  if (!fp || !Number.isFinite(fp.x) || !Number.isFinite(fp.y)) return false;
+  return Math.abs(fp.x - 50) >= 0.5 || Math.abs(fp.y - 50) >= 0.5;
+}
+
+export function focalPointToObjectPosition(fp?: FocalPoint | null): string {
+  if (!fp || !Number.isFinite(fp.x) || !Number.isFinite(fp.y)) return '50% 50%';
+  const x = Math.min(100, Math.max(0, fp.x));
+  const y = Math.min(100, Math.max(0, fp.y));
+  return `${Number(x.toFixed(1))}% ${Number(y.toFixed(1))}%`;
 }

@@ -1,5 +1,23 @@
 # Changelog
 
+## 1.3.0
+
+- Added a **Focus Crosshair** editor for photos and videos so you can set exactly which region stays centered when media is cropped or framed in mosaic panels and full-bleed displays.
+- Added a **Quick-Focus** crosshair button directly on library cards (highlighted in amber when a custom focal point is active) alongside the full **Edit** modal.
+- Included live **Wide (16:9)**, **Square (1:1)**, and **Portrait (2:3)** crop previews, keyboard arrow nudging, and a dedicated video play/pause and timeline scrub bar inside the focus editor.
+- Focal point changes sync live across all connected displays via Server-Sent Events (SSE) without disrupting active spreads, while preserving standard Ken Burns pan motion.
+- Fixed photos appearing double-rotated on Google Nest Hub by disabling duplicate FFmpeg auto-rotation (`-noautorotate`), handling all 8 EXIF orientation values explicitly, and invalidating stale Nest image caches (`img-v2`).
+
+## 1.2.1
+
+- Fixed a Home Assistant App Store manifest validation issue (`webui` format) so updates appear reliably when scanning the repository.
+- Added the built-in **Direct Cast & Dashboard Switcher** using native Google Cast v2 (`TLS` + protobuf) with LAN auto-discovery (`mDNS`), manual IP fallback, multiple saved displays, built-in Cast Receiver keep-alive (`disableIdleTimeout`), configurable auto-return from dashboards back to Folio, and Home Assistant `rest_command` webhooks.
+
+## 1.2.0
+
+- Added **Nest Hub & Kiosk Mode** with server-side media crushing (`Ultra-Light`, `Balanced`, `Crisp`), optional video audio stripping or poster-frame-only mode, automatic `CrKey` detection, code-split `?kiosk=1` bundles, simplified low-RAM transitions, and background Nest cache pre-warming with an LRU disk limit.
+- Added resilient sequential uploads with automatic `HEIC`/`HEIF` to JPEG conversion (preserving EXIF) across local uploads, ZIP archives, and Google Drive imports.
+
 ## 1.1.0
 
 - Added video support (`.mp4`, `.mov`, `.webm`, `.m4v`), including videos inside uploaded ZIP archives.

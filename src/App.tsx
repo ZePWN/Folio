@@ -7,9 +7,15 @@ import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react'
 import type { ManageTabId } from './components/ManagementConsole';
 import { SlideshowCanvas } from './components/SlideshowCanvas';
 import { api, normalizeAppState, resolveAppUrl } from './lib/api';
-import { activateCastKeepAlive } from './lib/castKeepAlive';
+import { activateCastKeepAlive, isCastReceiverEnvironment } from './lib/castKeepAlive';
 import { DEFAULT_SETTINGS } from './shared/types';
-import type { AppState, DisplaySettings, RemoteCommandType, WeatherData } from './shared/types';
+import type {
+  AppState,
+  CastOverviewResponse,
+  DisplaySettings,
+  RemoteCommandType,
+  WeatherData,
+} from './shared/types';
 
 const ManagementConsole = lazy(() =>
   import('./components/ManagementConsole').then((m) => ({ default: m.ManagementConsole }))
@@ -52,8 +58,7 @@ function readNestFromSearch(): 'force_on' | 'force_off' | 'auto' {
 }
 
 function detectNestHubDevice(): boolean {
-  if (typeof navigator === 'undefined') return false;
-  return /CrKey|Fuchsia/i.test(navigator.userAgent || '');
+  return isCastReceiverEnvironment();
 }
 
 export default function App() {
@@ -113,33 +118,56 @@ export default function App() {
     }
   }, []);
 
-  // Initial fetch
+  const sseInitReceivedRef = useRef(false);
+
+  // Fallback initial fetch ONLY if SSE `init` hasn't arrived within 2.2s (e.g. buffered proxy),
+  // avoiding duplicate full-library JSON fetches on every Nest Hub boot.
   useEffect(() => {
-    void refreshState();
+    const timer = window.setTimeout(() => {
+      if (!sseInitReceivedRef.current) {
+        void refreshState();
+      }
+    }, 2200);
+    return () => window.clearTimeout(timer);
   }, [refreshState]);
 
   // Prevent Nest Hub / Chromecast 10-minute idle timeout when Folio is cast via DashCast
   useEffect(() => {
     if (!loaded) return;
     if (!(state.settings.nestKeepAlive ?? true)) return;
-    if (!detectedNestHub) return;
+    if (!detectedNestHub && urlNestOverride !== 'force_on') return;
     activateCastKeepAlive();
-  }, [loaded, detectedNestHub, state.settings.nestKeepAlive]);
+  }, [loaded, detectedNestHub, urlNestOverride, state.settings.nestKeepAlive]);
 
-  // Live SSE sync with automatic reconnection
+  // Live SSE sync with exponential backoff + jitter and immediate recovery when network comes back
   useEffect(() => {
     let source: EventSource | null = null;
     let reconnectTimer: number | null = null;
     let disposed = false;
+    let attempt = 0;
+
+    const clearReconnect = () => {
+      if (reconnectTimer !== null) {
+        window.clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+    };
 
     const connect = () => {
       if (disposed) return;
+      clearReconnect();
       const role = !kioskMode && managerOpen ? 'manager' : 'display';
       source = new EventSource(resolveAppUrl(`/api/events?role=${role}`));
+
+      source.onopen = () => {
+        attempt = 0;
+      };
 
       source.addEventListener('init', (ev) => {
         try {
           const data = JSON.parse((ev as MessageEvent).data) as AppState;
+          sseInitReceivedRef.current = true;
+          attempt = 0;
           setState(normalizeAppState(data));
           setLoaded(true);
           setLoadError(null);
@@ -176,7 +204,21 @@ export default function App() {
       source.addEventListener('presence', (ev) => {
         try {
           const data = JSON.parse((ev as MessageEvent).data) as { connectedDisplays: number };
-          setState((prev) => ({ ...prev, connectedDisplays: data.connectedDisplays }));
+          setState((prev) =>
+            prev.connectedDisplays === data.connectedDisplays
+              ? prev
+              : { ...prev, connectedDisplays: data.connectedDisplays }
+          );
+        } catch {
+          // ignore
+        }
+      });
+
+      // Forward Cast status updates to CastSwitcherSection without opening a second SSE connection or re-rendering SlideshowCanvas
+      source.addEventListener('cast:updated', (ev) => {
+        try {
+          const data = JSON.parse((ev as MessageEvent).data) as CastOverviewResponse;
+          window.dispatchEvent(new CustomEvent<CastOverviewResponse>('folio:cast-updated', { detail: data }));
         } catch {
           // ignore
         }
@@ -196,17 +238,30 @@ export default function App() {
 
       source.onerror = () => {
         source?.close();
+        source = null;
         if (!disposed) {
-          reconnectTimer = window.setTimeout(connect, 3000);
+          const baseDelay = Math.min(30_000, 1500 * Math.pow(2, Math.min(attempt, 5)));
+          const jitter = Math.round(baseDelay * (0.8 + Math.random() * 0.4));
+          attempt += 1;
+          reconnectTimer = window.setTimeout(connect, jitter);
         }
       };
     };
 
+    const onOnline = () => {
+      if (disposed || source) return;
+      attempt = 0;
+      connect();
+    };
+
+    window.addEventListener('online', onOnline);
     connect();
     return () => {
       disposed = true;
+      window.removeEventListener('online', onOnline);
       source?.close();
-      if (reconnectTimer) window.clearTimeout(reconnectTimer);
+      source = null;
+      clearReconnect();
     };
   }, [kioskMode, managerOpen]);
 

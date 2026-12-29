@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { Check, ImageIcon, Play, Search, Star, X } from 'lucide-react';
-import { isVideoItem } from '../../shared/types';
+import { focalPointToObjectPosition, isVideoItem } from '../../shared/types';
 import type { Gallery, PhotoItem } from '../../shared/types';
 
 interface EditGalleryModalProps {
@@ -201,6 +201,7 @@ export const EditGalleryModal: React.FC<EditGalleryModalProps> = ({
                         playsInline
                         preload="metadata"
                         className="w-full h-full object-cover"
+                        style={{ objectPosition: focalPointToObjectPosition(previewCover.focalPoint) }}
                       />
                     ) : (
                       <img
@@ -208,6 +209,7 @@ export const EditGalleryModal: React.FC<EditGalleryModalProps> = ({
                         alt={previewCover.title}
                         referrerPolicy="no-referrer"
                         className="w-full h-full object-cover"
+                        style={{ objectPosition: focalPointToObjectPosition(previewCover.focalPoint) }}
                       />
                     )}
                     <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/80 via-black/35 to-transparent px-3 py-2">
@@ -310,6 +312,7 @@ export const EditGalleryModal: React.FC<EditGalleryModalProps> = ({
                             className={`w-full h-full object-cover transition-opacity duration-200 ${
                               included ? 'opacity-100' : 'opacity-65 group-hover:opacity-90'
                             }`}
+                            style={{ objectPosition: focalPointToObjectPosition(photo.focalPoint) }}
                           />
                         ) : (
                           <img
@@ -319,6 +322,7 @@ export const EditGalleryModal: React.FC<EditGalleryModalProps> = ({
                             className={`w-full h-full object-cover transition-opacity duration-200 ${
                               included ? 'opacity-100' : 'opacity-65 group-hover:opacity-90'
                             }`}
+                            style={{ objectPosition: focalPointToObjectPosition(photo.focalPoint) }}
                           />
                         )}
                         {isVideoItem(photo) && (
