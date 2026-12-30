@@ -19,6 +19,7 @@ interface DisplayOverlaysProps {
   settings: DisplaySettings;
   weather: WeatherData | null;
   now: Date;
+  nestMode?: boolean;
 }
 
 const CORNER_CLASSES: Record<OverlayCorner, string> = {
@@ -67,6 +68,7 @@ export const DisplayOverlays: React.FC<DisplayOverlaysProps> = ({
   settings,
   weather,
   now,
+  nestMode = false,
 }) => {
   const clock = formatClock(now, settings.clock24h);
   const dateText = formatDate(now);
@@ -84,7 +86,7 @@ export const DisplayOverlays: React.FC<DisplayOverlaysProps> = ({
       <div
         key="clock"
         className="flex flex-col select-none"
-        style={{ textShadow: '0 2px 18px rgba(0,0,0,0.85)' }}
+        style={nestMode ? undefined : { textShadow: '0 2px 18px rgba(0,0,0,0.85)' }}
       >
         <div className="flex items-baseline gap-1.5 font-[var(--font-display)] leading-none tracking-tight text-[#f4f4f5]">
           <span className="text-[clamp(2.5rem,5.2vw,4.5rem)] font-light tabular-nums">
@@ -110,7 +112,7 @@ export const DisplayOverlays: React.FC<DisplayOverlaysProps> = ({
       <div
         key="weather"
         className="flex flex-col select-none"
-        style={{ textShadow: '0 2px 16px rgba(0,0,0,0.85)' }}
+        style={nestMode ? undefined : { textShadow: '0 2px 16px rgba(0,0,0,0.85)' }}
       >
         <div className="flex items-center gap-2.5">
           <WeatherIcon code={weather.weatherCode} isDay={weather.isDay} />

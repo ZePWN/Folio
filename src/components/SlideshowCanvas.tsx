@@ -139,6 +139,14 @@ const VideoSlideLayer: React.FC<{
     el.muted = !videoSoundEnabled;
     if (paused || exiting) {
       el.pause();
+      if (exiting && nestMode) {
+        try {
+          el.removeAttribute('src');
+          el.load();
+        } catch {
+          // ignore cleanup error
+        }
+      }
       return;
     }
     const playPromise = el.play();
@@ -151,7 +159,7 @@ const VideoSlideLayer: React.FC<{
         }
       });
     }
-  }, [paused, exiting, videoSoundEnabled, photo.url]);
+  }, [paused, exiting, nestMode, videoSoundEnabled, photo.url]);
 
   const fireEndedOnce = () => {
     if (exiting || paused || loopVideo || endedTriggeredRef.current) return;
@@ -350,13 +358,17 @@ const MosaicPanel: React.FC<{
     const incomingKey = `${slot.photo.id}-${slot.revision}`;
     if (incomingKey === activeKeyRef.current) {
       // Keep active layer metadata (e.g. focalPoint, title) live-synced without triggering a transition
-      setLayers((prev) =>
-        prev.map((layer) =>
-          layer.key === incomingKey && layer.photo !== slot.photo
-            ? { ...layer, photo: slot.photo }
-            : layer
-        )
-      );
+      setLayers((prev) => {
+        let changed = false;
+        const next = prev.map((layer) => {
+          if (layer.key === incomingKey && layer.photo !== slot.photo) {
+            changed = true;
+            return { ...layer, photo: slot.photo };
+          }
+          return layer;
+        });
+        return changed ? next : prev;
+      });
       return;
     }
     activeKeyRef.current = incomingKey;
@@ -416,7 +428,9 @@ const MosaicPanel: React.FC<{
     setLayers((prev) => {
       const latest = prev[prev.length - 1];
       const next: SlideLayer[] = [];
-      if (latest) {
+      // On 1 GB Nest Hubs, never overlap an outgoing video decoder with an incoming photo/video
+      const dropOutgoingVideo = Boolean(nestMode && latest && isVideoItem(latest.photo));
+      if (latest && !dropOutgoingVideo) {
         // Preserve latest.kbSpec intact so the exiting photo holds its Ken Burns pose without snapping back
         next.push({ ...latest, entering: false, exiting: false });
       }
@@ -470,7 +484,9 @@ const MosaicPanel: React.FC<{
     const tx = signX * factor * 2.1;
     const ty = signY * factor * 1.4;
     const spec: KenBurnsSpec = {
-      transform: `scale(${scale.toFixed(4)}) translate3d(${tx.toFixed(2)}%, ${ty.toFixed(2)}%, 0)`,
+      transform: nestMode
+        ? `scale(${scale.toFixed(4)}) translate(${tx.toFixed(2)}%, ${ty.toFixed(2)}%)`
+        : `scale(${scale.toFixed(4)}) translate3d(${tx.toFixed(2)}%, ${ty.toFixed(2)}%, 0)`,
       durationSec: Math.max(3.5, kenBurnsDurationSec),
     };
 
@@ -495,6 +511,7 @@ const MosaicPanel: React.FC<{
     paused,
     kenBurnsIntensity,
     kenBurnsDurationSec,
+    nestMode,
     slot.photo,
     slot.revision,
   ]);
@@ -511,28 +528,28 @@ const MosaicPanel: React.FC<{
         height: `${slot.cell.h * 100}%`,
         padding: `${halfGutter}px`,
         boxSizing: 'border-box',
-        transition: simpleTransitions
+        transition: simpleTransitions || nestMode
           ? 'none'
           : `left ${transitionDurationMs}ms cubic-bezier(0.22, 1, 0.36, 1), top ${transitionDurationMs}ms cubic-bezier(0.22, 1, 0.36, 1), width ${transitionDurationMs}ms cubic-bezier(0.22, 1, 0.36, 1), height ${transitionDurationMs}ms cubic-bezier(0.22, 1, 0.36, 1)`,
       }}
     >
       <div
         className="relative w-full h-full overflow-hidden bg-[#0e0e10]"
-        style={{ borderRadius: `${radiusPx}px` }}
+        style={radiusPx > 0 ? { borderRadius: `${radiusPx}px` } : undefined}
       >
         {layers.map((layer) => {
           const isFailed = failedIds.has(layer.photo.id);
           const transform = simpleTransitions
-            ? 'none'
+            ? undefined
             : layer.entering
             ? getInitialTransform(transitionStyle, layer.direction)
             : layer.exiting
             ? getExitTransform(transitionStyle, layer.direction)
+            : nestMode
+            ? undefined
             : 'translate3d(0, 0, 0) scale(1)';
           const opacity = layer.entering || layer.exiting ? 0 : 1;
-          const promoteLayer =
-            !simpleTransitions &&
-            (!nestMode || layer.entering || layer.exiting || Boolean(layer.kbSpec));
+          const promoteLayer = !simpleTransitions && !nestMode;
           const simpleDurMs = Math.min(340, Math.max(140, Math.round(transitionDurationMs * 0.35)));
 
           return (
@@ -600,10 +617,10 @@ const MosaicPanel: React.FC<{
                           objectPosition: focalPointToObjectPosition(layer.photo.focalPoint),
                           transform: layer.kbSpec.transform,
                           transition: `transform ${layer.kbSpec.durationSec}s cubic-bezier(0.2, 0.05, 0.8, 0.95)`,
+                          willChange: nestMode ? undefined : 'transform',
                         }
                       : {
                           objectPosition: focalPointToObjectPosition(layer.photo.focalPoint),
-                          transform: 'scale(1) translate3d(0, 0, 0)',
                         }
                   }
                 />
@@ -618,6 +635,7 @@ const MosaicPanel: React.FC<{
                   style={metadataStyle}
                   layout={metadataLayout}
                   fields={metadataFields}
+                  nestMode={nestMode}
                 />
               )}
             </div>
@@ -647,7 +665,7 @@ export const SlideshowCanvas: React.FC<SlideshowCanvasProps> = ({
   const effectiveMaxPanels = nestMode
     ? Math.max(1, Math.min(settings.maxPanels, settings.nestMaxPanels ?? 2))
     : settings.maxPanels;
-  const effectiveKenBurns = settings.kenBurns && (!nestMode || (settings.nestKenBurns ?? true));
+  const effectiveKenBurns = settings.kenBurns && (!nestMode || (settings.nestKenBurns ?? false));
   const simpleTransitions = isKioskOrNest && Boolean(settings.nestSimpleTransitions);
   const pauseWhenHidden = isKioskOrNest && (settings.kioskPauseWhenHidden ?? true);
   const hideControlBar = isKioskOrNest && (settings.kioskHideControlBar ?? true);
@@ -695,6 +713,26 @@ export const SlideshowCanvas: React.FC<SlideshowCanvasProps> = ({
   const pageBootAtRef = useRef<number>(Date.now());
   const refreshDueRef = useRef<boolean>(false);
   const reloadCheckInFlightRef = useRef<boolean>(false);
+  const spreadTimerRef = useRef<number | null>(null);
+  const spreadRafRef = useRef<number>(0);
+  const mergeTimersRef = useRef<number[]>([]);
+
+  useEffect(() => {
+    return () => {
+      if (spreadTimerRef.current !== null) {
+        window.clearTimeout(spreadTimerRef.current);
+        spreadTimerRef.current = null;
+      }
+      if (spreadRafRef.current) {
+        cancelAnimationFrame(spreadRafRef.current);
+        spreadRafRef.current = 0;
+      }
+      for (const id of mergeTimersRef.current) {
+        window.clearTimeout(id);
+      }
+      mergeTimersRef.current = [];
+    };
+  }, []);
 
   // Probe /api/health before a scheduled reload so a momentary HA restart or Wi-Fi drop never strands a Nest Hub on a browser error screen
   const safeReloadIfHealthy = useCallback(async () => {
@@ -886,10 +924,10 @@ export const SlideshowCanvas: React.FC<SlideshowCanvasProps> = ({
     return () => document.removeEventListener('fullscreenchange', onFsChange);
   }, []);
 
-  // Burn-in protection micro pixel-shift
+  // Burn-in protection micro pixel-shift (disabled on Nest Hub LCD panels to avoid full-screen compositor layers)
   useEffect(() => {
-    if (!settings.pixelShiftEnabled || (pauseWhenHidden && isPageHidden)) {
-      if (!settings.pixelShiftEnabled) setPixelShift({ x: 0, y: 0 });
+    if (nestMode || !settings.pixelShiftEnabled || (pauseWhenHidden && isPageHidden)) {
+      if (nestMode || !settings.pixelShiftEnabled) setPixelShift({ x: 0, y: 0 });
       return;
     }
     const offsets = [
@@ -907,7 +945,7 @@ export const SlideshowCanvas: React.FC<SlideshowCanvasProps> = ({
       setPixelShift(offsets[step]);
     }, settings.pixelShiftIntervalSec * 1000);
     return () => window.clearInterval(id);
-  }, [settings.pixelShiftEnabled, settings.pixelShiftIntervalSec, pauseWhenHidden, isPageHidden]);
+  }, [nestMode, settings.pixelShiftEnabled, settings.pixelShiftIntervalSec, pauseWhenHidden, isPageHidden]);
 
   const recordRecent = useCallback((ids: string[], maxKeep: number) => {
     const merged = [...ids, ...recentIdsRef.current];
@@ -998,11 +1036,24 @@ export const SlideshowCanvas: React.FC<SlideshowCanvasProps> = ({
         setBeatCycle((c) => c + 1);
       };
 
+      if (spreadTimerRef.current !== null) {
+        window.clearTimeout(spreadTimerRef.current);
+        spreadTimerRef.current = null;
+      }
+      if (spreadRafRef.current) {
+        cancelAnimationFrame(spreadRafRef.current);
+        spreadRafRef.current = 0;
+      }
+
       if (animateFade) {
         setSpreadTransitioning(true);
-        window.setTimeout(() => {
+        spreadTimerRef.current = window.setTimeout(() => {
+          spreadTimerRef.current = null;
           applySpread();
-          requestAnimationFrame(() => setSpreadTransitioning(false));
+          spreadRafRef.current = requestAnimationFrame(() => {
+            spreadRafRef.current = 0;
+            setSpreadTransitioning(false);
+          });
         }, Math.min(360, settings.transitionDurationMs * 0.4));
       } else {
         applySpread();
@@ -1082,9 +1133,11 @@ export const SlideshowCanvas: React.FC<SlideshowCanvasProps> = ({
 
       const ghostKey = `ghost-${result.removedSlot.cell.id}-${Date.now()}`;
       setExitingSlots((existing) => [...existing, { key: ghostKey, slot: result.removedSlot }]);
-      window.setTimeout(() => {
+      const mergeTimerId = window.setTimeout(() => {
+        mergeTimersRef.current = mergeTimersRef.current.filter((id) => id !== mergeTimerId);
         setExitingSlots((existing) => existing.filter((item) => item.key !== ghostKey));
-      }, settings.transitionDurationMs + 180);
+      }, settings.transitionDurationMs + (nestMode ? 60 : 180));
+      mergeTimersRef.current.push(mergeTimerId);
 
       slotsRef.current = result.nextSlots;
       setSlots(result.nextSlots);
@@ -1099,7 +1152,7 @@ export const SlideshowCanvas: React.FC<SlideshowCanvasProps> = ({
 
       return true;
     },
-    [settings.transitionDurationMs, chooseNextKenBurnsIndex]
+    [settings.transitionDurationMs, nestMode, chooseNextKenBurnsIndex]
   );
 
   const playOnceAndSwap =
@@ -1686,7 +1739,10 @@ export const SlideshowCanvas: React.FC<SlideshowCanvasProps> = ({
             transitionDuration: `${Math.min(480, settings.transitionDurationMs * 0.45)}ms`,
             padding: `${outerPad}px`,
             boxSizing: 'border-box',
-            transform: `translate3d(${pixelShift.x}px, ${pixelShift.y}px, 0)`,
+            transform:
+              !nestMode && (pixelShift.x !== 0 || pixelShift.y !== 0)
+                ? `translate3d(${pixelShift.x}px, ${pixelShift.y}px, 0)`
+                : undefined,
           }}
         >
           <div key={spreadKey} className="relative w-full h-full">
@@ -1706,7 +1762,9 @@ export const SlideshowCanvas: React.FC<SlideshowCanvasProps> = ({
               >
                 <div
                   className="w-full h-full overflow-hidden bg-[#0e0e10]"
-                  style={{ borderRadius: `${settings.radiusPx}px` }}
+                  style={
+                    settings.radiusPx > 0 ? { borderRadius: `${settings.radiusPx}px` } : undefined
+                  }
                 >
                   {isVideoItem(slot.photo) && !slot.photo.posterUrl ? (
                     nestMode ? (
@@ -1740,7 +1798,7 @@ export const SlideshowCanvas: React.FC<SlideshowCanvasProps> = ({
                 key={slot.cell.id}
                 slot={slot}
                 gutterPx={settings.gutterPx}
-                radiusPx={settings.radiusPx}
+                radiusPx={nestMode && slots.length === 1 ? 0 : settings.radiusPx}
                 transitionStyle={settings.transitionStyle}
                 transitionDurationMs={settings.transitionDurationMs}
                 kenBurnsActive={
@@ -1776,12 +1834,14 @@ export const SlideshowCanvas: React.FC<SlideshowCanvasProps> = ({
         </div>
       )}
 
-      {/* Nighttime dimming scrim */}
-      <div
-        aria-hidden="true"
-        className="pointer-events-none fixed inset-0 z-10 bg-black transition-opacity duration-[2000ms]"
-        style={{ opacity: dimActive ? settings.nightDimOpacity : 0 }}
-      />
+      {/* Nighttime dimming scrim (only mounted when enabled or active) */}
+      {(settings.nightDimEnabled || dimActive) && (
+        <div
+          aria-hidden="true"
+          className="pointer-events-none fixed inset-0 z-10 bg-black transition-opacity duration-[2000ms]"
+          style={{ opacity: dimActive ? settings.nightDimOpacity : 0 }}
+        />
+      )}
 
       {/* Minimal corner overlays: clock, date, weather */}
       {photos.length > 0 && (
@@ -1789,6 +1849,7 @@ export const SlideshowCanvas: React.FC<SlideshowCanvasProps> = ({
           settings={settings}
           weather={weather}
           now={now}
+          nestMode={nestMode}
         />
       )}
 

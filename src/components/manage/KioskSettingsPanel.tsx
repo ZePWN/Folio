@@ -436,10 +436,10 @@ export const KioskSettingsPanel: React.FC<KioskSettingsPanelProps> = ({
             </div>
 
             <ToggleRow
-              checked={settings.nestKenBurns ?? true}
+              checked={settings.nestKenBurns ?? false}
               onChange={(val) => void onUpdateSettings({ nestKenBurns: val })}
               title="Keep Ken Burns motion in Nest Mode"
-              description="Turn off if your Home Assistant Cast dashboard still feels tight on GPU memory."
+              description="Off by default to prevent continuous GPU compositing. Turn on only if your display has headroom."
             />
 
             <ToggleRow
@@ -529,10 +529,10 @@ export const KioskSettingsPanel: React.FC<KioskSettingsPanelProps> = ({
 
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 items-start">
           <ToggleRow
-            checked={settings.nestSimpleTransitions ?? false}
+            checked={settings.nestSimpleTransitions ?? true}
             onChange={(val) => void onUpdateSettings({ nestSimpleTransitions: val })}
             title="Simplified low-RAM transitions"
-            description="Disables double-panel swaps and dynamic split/merge layout animations, using single-panel fade-through-black swaps so the outgoing image unmounts before the next decodes."
+            description="Recommended for Nest Hub 1st & 2nd gen. Disables double-panel swaps and split/merge layout animations, using single-panel fade-through-black swaps so the outgoing image unmounts before the next decodes."
           />
 
           <div className="p-4 rounded-xl border border-[#222226] bg-[#111113] space-y-3">

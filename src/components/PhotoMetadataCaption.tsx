@@ -17,6 +17,7 @@ export interface PhotoMetadataCaptionProps {
   layout: MetadataLayout;
   fields: MetadataField[];
   compact?: boolean;
+  nestMode?: boolean;
 }
 
 const POSITION_CLASSES: Record<MetadataPosition, string> = {
@@ -62,6 +63,7 @@ export const PhotoMetadataCaption: React.FC<PhotoMetadataCaptionProps> = ({
   layout,
   fields,
   compact = false,
+  nestMode = false,
 }) => {
   if (!fields || fields.length === 0) return null;
 
@@ -403,7 +405,7 @@ export const PhotoMetadataCaption: React.FC<PhotoMetadataCaptionProps> = ({
 
       <div
         className={`absolute flex flex-col ${widthClass} ${posClass}`}
-        style={{ textShadow: '0 1px 12px rgba(0, 0, 0, 0.85)' }}
+        style={nestMode ? undefined : { textShadow: '0 1px 12px rgba(0, 0, 0, 0.85)' }}
       >
         {layout === 'inline' ? renderInline() : renderStacked()}
       </div>

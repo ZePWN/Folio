@@ -40,9 +40,8 @@ body,
   font-family: var(--font-sans);
 }
 
-/* GPU-composited Ken Burns image helper */
+/* Ken Burns image helper (only promote GPU layers while actively animating) */
 .folio-ken-burns-img {
-  will-change: transform;
   transform-origin: center center;
 }
 
